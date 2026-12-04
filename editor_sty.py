@@ -12,6 +12,9 @@ Teclas: Ctrl+Z desfaz, Ctrl+S salva, Ctrl+Shift+S salva como
 Tema:   botão "Modo escuro / Modo claro" (a escolha fica salva em ~/.editor_sty.json)
 Régua:  clique = tocar a partir dali · arraste = selecionar um trecho (toca só ele, em loop)
         · botão direito ou "Limpar trecho" = volta a tocar a seção inteira
+Mixer:  faders de Volume, Pan e Reverb para cada parte (Rhythm, Bass, Chord, Pad, Phrase) da
+        seção atual; "Todas as seções" aplica a todas as seções em que a parte é usada.
+        Partes com automação (ex.: reverb que varia dentro da seção) aparecem como "auto".
 Grade:  de 1/4 até 1/128, com tercinas e "Livre" (1 tick) para ajustes finos
 Teclado: as teclas que você aperta no teclado Yamaha acendem no piano da tela
         (escolha a "Entrada MIDI"; ela é escolhida sozinha junto com a porta de saída).
@@ -24,8 +27,9 @@ import json
 import os
 import shutil
 import sys
+import time
 
-from sty_core import Style
+from sty_core import CC_PAN, CC_REVERB, CC_VOLUME, Style
 
 try:
     from sty_player import (MidiIn, MidiOut, Player, build_schedule, match_input_port,
@@ -48,6 +52,21 @@ ROW, KEYW, RULER_H, EDGE = 14, 56, 26, 6      # alturas/larguras em pixels
 GRADES = {"1/4": 1, "1/8": 1 / 2, "1/16": 1 / 4, "1/32": 1 / 8, "1/64": 1 / 16, "1/128": 1 / 32,
           "1/8 tercina": 1 / 3, "1/16 tercina": 1 / 6, "1/32 tercina": 1 / 12,
           "Livre (1 tick)": None}
+
+# parâmetros do mixer: (controlador MIDI, valor mostrado quando o ritmo não define, rótulo)
+MIX_PARAMS = {"volume": (CC_VOLUME, 100, "Volume"),
+              "pan": (CC_PAN, 64, "Pan"),
+              "reverb": (CC_REVERB, 40, "Reverb")}
+
+
+def fmt_param(param, v):
+    """Texto do valor no mixer: pan como C/L/R (estilo Yamaha), os demais como número."""
+    if v is None:
+        return "--"
+    if param == "pan":
+        return "C" if v == 64 else (f"L{64 - v}" if v < 64 else f"R{v - 64}")
+    return str(v)
+
 
 CONFIG = os.path.join(os.path.expanduser("~"), ".editor_sty.json")   # guarda o tema
 
@@ -116,6 +135,7 @@ class Model:
         self.sel = None
         self.drag = None
         self.is_new = False        # ritmo novo, ainda sem arquivo
+        self._vol_t = 0.0          # agrupa o arrastar de um fader em um só "desfazer"
         self.grade = "1/16"        # chave de GRADES
         self.range = None          # trecho selecionado (ticks desde o início da seção)
         self.start = None          # onde começar a tocar (ticks desde o início da seção)
@@ -298,6 +318,45 @@ class Model:
             self.dirty = True
         self.vel = v
 
+    # ---- mixer: volume, pan e reverb por canal (valores no início de cada seção) ----
+    def mixer_channels(self):
+        """Canais 9-16 (partes do ritmo) mais qualquer outro que tenha notas ou volume na seção."""
+        usados = set(self.style.notes_per_channel(self.sec[1], self.sec[2]))
+        usados |= {c for c in range(1, 17) if self.style.get_volume(self.sec[0], c) is not None}
+        return sorted(set(range(9, 17)) | usados)
+
+    def param_value(self, ch, param):
+        return self.style.get_cc(self.sec[0], ch, MIX_PARAMS[param][0])
+
+    def param_editable(self, ch, param):
+        """False quando o ritmo automatiza o parâmetro dentro da seção (várias mensagens)."""
+        return self.style.cc_count(self.sec[0], ch, MIX_PARAMS[param][0]) <= 1
+
+    def set_param(self, ch, param, value, everywhere=False):
+        """Muda o parâmetro do canal na seção atual (ou em todas as seções que usam o canal).
+        Seções em que o ritmo automatiza o parâmetro não são tocadas. Devolve o valor
+        gravado, ou None se nada pôde ser alterado."""
+        cc = MIX_PARAMS[param][0]
+        alvos = [nome for nome, _, _ in (self.style.sections() if everywhere else [self.sec])
+                 if self.style.cc_count(nome, ch, cc) <= 1
+                 and (nome == self.sec[0] or self.style.uses_channel(nome, ch))]
+        if not alvos:
+            return None
+        now = time.monotonic()
+        if now - self._vol_t > 0.6:            # um gesto novo = um passo de "desfazer"
+            self.push_undo()
+        self._vol_t = now
+        for nome in alvos:
+            self.style.set_cc(nome, ch, cc, value)
+        self.dirty = True
+        return max(0, min(127, int(value)))
+
+    def volume(self, ch):
+        return self.param_value(ch, "volume")
+
+    def set_volume(self, ch, value, everywhere=False):
+        return self.set_param(ch, "volume", value, everywhere)
+
     def pos_text(self, tick):
         rel = (tick - self.sec[1]) / self.ppq
         return f"compasso {int(rel // 4) + 1}, tempo {int(rel % 4) + 1}"
@@ -332,6 +391,10 @@ if tk is not None:
             self._kb_down = {}                    # teclas apertadas no teclado -> velocity
             self.in_var = tk.StringVar()
             self.show_kb_var = tk.IntVar(value=1)
+            self.show_mixer_var = tk.IntVar(value=1)
+            self.mix_scope_var = tk.StringVar(value="secao")
+            self.mix_param_var = tk.StringVar(value="volume")
+            self._mix_ui = {}                     # canal -> {"shown": valor, "touched": bool}
             self.follow_var = tk.IntVar(value=1)
             self.port_var = tk.StringVar()
             self.scope_var = tk.StringVar(value="Só o canal")
@@ -428,6 +491,8 @@ if tk is not None:
             ttk.Checkbutton(row, text="Enviar timbres do arquivo", variable=self.setup_var).pack(
                 side="left", padx=(14, 0))
             ttk.Button(row, text="Limpar trecho", command=self.on_ruler_clear).pack(side="left", padx=(18, 0))
+            ttk.Checkbutton(row, text="Mixer", variable=self.show_mixer_var,
+                            command=self.toggle_mixer).pack(side="left", padx=(18, 0))
 
             ttk.Label(self, textvariable=self.status, style="Status.TLabel", anchor="w").pack(
                 side="bottom", fill="x")
@@ -477,6 +542,24 @@ if tk is not None:
             self.hbar = ttk.Scrollbar(right, orient="horizontal", command=self._xview)
             self.hbar.grid(row=2, column=1, sticky="ew")
             self.roll.config(xscrollcommand=self._xset, yscrollcommand=self._yset)
+
+            self.mixer = ttk.Frame(right, style="Mixer.TFrame", padding=(14, 10))
+            self.mixer.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+            top = ttk.Frame(self.mixer, style="Mixer.TFrame")
+            top.pack(fill="x")
+            self.mix_title = ttk.Label(top, text="MIXER", style="MixCaption.TLabel")
+            self.mix_title.pack(side="left", padx=(0, 18))
+            for chave, (_, _, rotulo) in MIX_PARAMS.items():
+                ttk.Radiobutton(top, text=rotulo, value=chave, variable=self.mix_param_var,
+                                style="Mix.TRadiobutton", command=self.rebuild_mixer).pack(
+                    side="left", padx=(0, 14))
+            ttk.Radiobutton(top, text="Todas as seções", value="todas", variable=self.mix_scope_var,
+                            style="Mix.TRadiobutton").pack(side="right")
+            ttk.Radiobutton(top, text="Só esta seção", value="secao", variable=self.mix_scope_var,
+                            style="Mix.TRadiobutton").pack(side="right", padx=(0, 14))
+            ttk.Label(top, text="Aplicar a:", style="MixCaption.TLabel").pack(side="right", padx=(0, 10))
+            self.mix_body = ttk.Frame(self.mixer, style="Mixer.TFrame")
+            self.mix_body.pack(fill="x", pady=(8, 0))
 
             r = self.roll
             r.bind("<ButtonPress-1>", self.on_press)
@@ -540,7 +623,8 @@ if tk is not None:
                        darkcolor=[("pressed", hover), ("active", hover)])
             st.configure("Accent.TButton", font=self._font(10, "bold"))
             st.configure("Stop.TButton", font=self._font(10, "bold"))
-            for nome, bg in (("TCheckbutton", p["bg"]), ("Side.TCheckbutton", p["panel"])):
+            for nome, bg in (("TCheckbutton", p["bg"]), ("Side.TCheckbutton", p["panel"]),
+                             ("Mix.TRadiobutton", p["panel"])):
                 st.configure(nome, background=bg, foreground=p["fg"], focuscolor=bg,
                              indicatorbackground=p["input_bg"], indicatorforeground=p["accent_fg"],
                              upperbordercolor=p["border"], lowerbordercolor=p["border"])
@@ -561,6 +645,15 @@ if tk is not None:
                          lightcolor=p["input_bg"], darkcolor=p["input_bg"], insertcolor=p["fg"],
                          padding=(6, 4))
             st.map("TSpinbox", bordercolor=[("focus", p["accent"])])
+            st.configure("Mixer.TFrame", background=p["panel"])
+            st.configure("MixCaption.TLabel", background=p["panel"], foreground=p["muted"], font=small)
+            st.configure("MixName.TLabel", background=p["panel"], foreground=p["fg"], font=self._font(9, "bold"))
+            st.configure("MixSel.TLabel", background=p["panel"], foreground=p["accent"], font=self._font(9, "bold"))
+            st.configure("MixDim.TLabel", background=p["panel"], foreground=p["muted"], font=self._font(9, "bold"))
+            st.configure("MixVal.TLabel", background=p["panel"], foreground=p["fg"], font=self._font(10, "bold"))
+            st.configure("TScale", background=p["btn_hover"], troughcolor=p["panel2"],
+                         bordercolor=p["border"], lightcolor=p["btn_hover"], darkcolor=p["btn_hover"])
+            st.map("TScale", background=[("active", p["accent"])])
             st.configure("TSeparator", background=p["border"])
             st.configure("TScrollbar", background=p["btn"], troughcolor=p["panel2"],
                          bordercolor=p["panel2"], arrowcolor=p["fg"], lightcolor=p["btn"],
@@ -727,6 +820,104 @@ if tk is not None:
                 if self.midi_in:
                     self.midi_in.close()
                 self.destroy()
+
+        # ---------- mixer ----------
+        def toggle_mixer(self):
+            if self.show_mixer_var.get():
+                self.mixer.grid()
+                self.rebuild_mixer()
+            else:
+                self.mixer.grid_remove()
+
+        def rebuild_mixer(self):
+            for w in self.mix_body.winfo_children():
+                w.destroy()
+            self._mix_ui = {}
+            if not self.m.sec or not self.show_mixer_var.get():
+                return
+            param = self.mix_param_var.get()
+            _, padrao, _ = MIX_PARAMS[param]
+            horiz = param == "pan"                              # pan: esquerda <-> direita
+            self.mix_title.config(text=f"MIXER  \u2014  {self.m.sec[0]}")
+            counts = self.m.counts()
+            for ch in self.m.mixer_channels():
+                v = self.m.param_value(ch, param)
+                editavel = self.m.param_editable(ch, param)
+                shown = padrao if v is None else v              # o padrão só aparece, não é gravado
+                var = tk.StringVar(value=fmt_param(param, v) if editavel else "auto")
+                self._mix_ui[ch] = {"shown": shown, "touched": v is not None, "var": var}
+                col = ttk.Frame(self.mix_body, style="Mixer.TFrame")
+                col.pack(side="left", padx=(0, 14))
+                usado = counts.get(ch, 0) > 0 or self.m.volume(ch) is not None
+                estilo = "MixSel.TLabel" if ch == self.m.ch else ("MixName.TLabel" if usado else "MixDim.TLabel")
+                lbl = ttk.Label(col, text=CANAIS.get(ch, "Extra"), style=estilo, cursor="hand2")
+                lbl.pack()
+                lbl.bind("<Button-1>", lambda e, c=ch: self.select_channel(c))
+                ttk.Label(col, text=f"canal {ch}", style="MixCaption.TLabel").pack()
+                if horiz:
+                    sc = ttk.Scale(col, from_=0, to=127, orient="horizontal", length=66, value=shown,
+                                   command=lambda val, c=ch: self.on_fader(c, val))
+                    sc.pack(pady=(34, 34))                      # mantém a altura do painel
+                else:
+                    sc = ttk.Scale(col, from_=127, to=0, orient="vertical", length=90, value=shown,
+                                   command=lambda val, c=ch: self.on_fader(c, val))
+                    sc.pack(pady=(4, 2))
+                if not editavel:
+                    sc.state(["disabled"])                      # automação: não dá para editar um valor só
+                self._mix_ui[ch]["scale"] = sc
+                vl = ttk.Label(col, textvariable=var, style="MixVal.TLabel", cursor="hand2")
+                vl.pack()
+                vl.bind("<Double-Button-1>", lambda e, c=ch: self.reset_fader(c))
+
+        def select_channel(self, ch):
+            self.m.set_channel(ch)
+            self.refresh_all(scroll=True)
+
+        def reset_fader(self, ch):
+            """Duplo clique no número: volta ao padrão (no pan, centro)."""
+            param = self.mix_param_var.get()
+            ui = self._mix_ui.get(ch)
+            if ui is None or not self.m.param_editable(ch, param):
+                return
+            padrao = MIX_PARAMS[param][1]
+            ui["touched"] = True
+            self.on_fader(ch, padrao)
+            try:
+                ui["scale"].set(padrao)
+            except Exception:
+                pass
+
+        def on_fader(self, ch, val):
+            ui = self._mix_ui.get(ch)
+            if ui is None or not self.m.sec:
+                return
+            param = self.mix_param_var.get()
+            v = int(round(float(val)))
+            cur = self.m.param_value(ch, param)
+            if cur == v:
+                return                                    # nada mudou (o ttk avisa ao posicionar o fader)
+            if cur is None and not ui["touched"] and v == ui["shown"]:
+                return
+            if not self.m.param_editable(ch, param):
+                return
+            ui["touched"], ui["shown"] = True, v
+            if self.m.set_param(ch, param, v, everywhere=self.mix_scope_var.get() == "todas") is None:
+                return
+            ui["var"].set(fmt_param(param, v))
+            self._send_live_cc(ch, MIX_PARAMS[param][0], v)
+            self.after_change()
+
+        def _send_live_cc(self, ch, cc, v):
+            """Manda o valor para o teclado na hora, para você ouvir enquanto arrasta."""
+            if Player is None or self.midi is None or self.midi.port is None:
+                return
+            solo = self.scope_var.get().startswith("Só")
+            oc = self.outch_var.get()
+            c = int(oc) if solo and oc.isdigit() and ch == self.m.ch else ch
+            try:
+                self.midi.send(bytes([0xB0 | (c - 1), cc, v]))
+            except Exception:
+                pass
 
         def after_change(self):
             self.update_title()
@@ -1144,6 +1335,7 @@ if tk is not None:
             self.chbox.config(values=vals)
             self.chbox.current(self.m.ch - 1)
             self.sync_vel()
+            self.rebuild_mixer()
             self.draw_keys()
             self.redraw()
             self.after_change()

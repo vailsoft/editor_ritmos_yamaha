@@ -10,6 +10,9 @@ import sys
 from dataclasses import dataclass, field
 
 
+CC_VOLUME, CC_PAN, CC_REVERB, CC_CHORUS = 7, 10, 91, 93
+
+
 def read_vlq(b, i):
     v = 0
     while True:
@@ -283,6 +286,53 @@ class Style:
                 e.data = name.encode("latin1", "replace")
                 return True
         return False
+
+    # ---------- controladores por canal no início de cada seção (volume, pan, reverb...) ----------
+    def _section_range(self, section):
+        return next((a, b) for n, a, b in self.sections() if n == section)
+
+    def _cc_events(self, section, channel, cc):
+        t0, t1 = self._section_range(section)
+        return [e for e in self.events
+                if t0 <= e.tick < t1 and e.kind == "ch" and (e.status & 0xF0) == 0xB0
+                and e.channel == channel and e.data[0] == cc]
+
+    def get_cc(self, section, channel, cc):
+        """Valor inicial (0-127) do controlador na seção, ou None se a seção não define."""
+        ev = self._cc_events(section, channel, cc)
+        return ev[0].data[1] if ev else None
+
+    def cc_count(self, section, channel, cc):
+        """Quantas mensagens desse controlador há na seção (mais de 1 = automação)."""
+        return len(self._cc_events(section, channel, cc))
+
+    def set_cc(self, section, channel, cc, value):
+        """Define o controlador (0-127) no início da seção. Se já existe uma mensagem,
+        só troca o valor; senão cria uma logo depois do marcador da seção (antes das
+        notas). Só mexe na PRIMEIRA mensagem: automações no meio da seção não são
+        alteradas. Devolve o valor gravado."""
+        value = max(0, min(127, int(value)))
+        ev = self._cc_events(section, channel, cc)
+        if ev:
+            ev[0].data = bytes([cc, value])
+            return value
+        t0, _ = self._section_range(section)
+        i = next(i for i, x in enumerate(self.events)
+                 if x.kind == "meta" and x.meta_type == 0x06 and x.tick == t0 and x.text == section)
+        self.events.insert(i + 1, Event(t0, "ch", 0xB0 | (channel - 1), bytes([cc, value])))
+        return value
+
+    def get_volume(self, section, channel):
+        return self.get_cc(section, channel, CC_VOLUME)
+
+    def set_volume(self, section, channel, value):
+        return self.set_cc(section, channel, CC_VOLUME, value)
+
+    def uses_channel(self, section, channel):
+        """True se o canal tem notas ou volume definido na seção."""
+        t0, t1 = self._section_range(section)
+        return self.get_volume(section, channel) is not None or \
+            channel in self.notes_per_channel(t0, t1)
 
 
 def main(path):
