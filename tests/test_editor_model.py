@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 import editor_sty
-from editor_sty import GRADES, Model
+from editor_sty import GM_PROGRAM_NAMES, GRADES, Model, gm_program_name
 from sty_core import Style
 from tests import helpers as h
 
@@ -93,6 +93,18 @@ class TestEdicao(Base):
         self.m.set_velocity(999)
         self.assertEqual(n.velocity, 127)
 
+    def test_controles_midi_atualizam_mixer_e_desfazem_juntos(self):
+        original = self.m.style.to_bytes()
+        self.m.set_param(11, "volume", 72)
+        self.m.set_param(11, "pan", 38)
+        self.m.set_param(11, "reverb", 91)
+        self.assertEqual(self.m.style.get_cc("Main A", 11, 7), 72)
+        self.assertEqual(self.m.style.get_cc("Main A", 11, 10), 38)
+        self.assertEqual(self.m.style.get_cc("Main A", 11, 91), 91)
+        self.assertIn(11, self.m.mixer_channels())
+        self.assertTrue(self.m.undo())
+        self.assertEqual(self.m.style.to_bytes(), original)
+
     def test_salvar_cria_backup_e_confere(self):
         self.m.press(self.t0 + 100, 60, 20)
         self.m.release()
@@ -101,6 +113,82 @@ class TestEdicao(Base):
         self.assertEqual(h.ler(self.path + ".bak"), h.build_style_bytes())
         self.assertEqual(len(Style.load(self.path).get_notes("Main A", 11)), 5)
         self.assertFalse(self.m.dirty)
+
+    def test_notas_gravadas_preservam_duracao_e_agrupam_desfazer(self):
+        original = self.m.style.to_bytes()
+        length = self.t1 - self.t0
+        self.m.begin_recording()
+        self.assertTrue(self.m.add_recorded_note(121, 600, 60, 83))
+        self.assertTrue(self.m.add_recorded_note(length - 10, length + 50, 64, 70))
+        self.assertFalse(self.m.add_recorded_note(length, length + 50, 67, 90))
+        self.m.end_recording()
+
+        gravadas = [n for n in self.m.notes if n.pitch in (60, 64)]
+        self.assertEqual([(n.start - self.t0, n.end - self.t0, n.velocity)
+                          for n in gravadas], [(121, 600, 83), (length - 10, length, 70)])
+        self.assertTrue(self.m.undo())
+        self.assertEqual(self.m.style.to_bytes(), original)
+
+    def test_duplicar_notas_mescla_desloca_limita_e_desfaz(self):
+        # A Fill In tem um compasso; esta nota começa antes do fim e precisa ser cortada.
+        self.m.style.add_note(11, 45, self.t0 + self.m.ppq * 4 - 100, 300, 75)
+        self.m.load_notes()
+        original = self.m.style.to_bytes()
+        source_before = [(n.pitch, n.start, n.end, n.velocity) for n in self.m.notes]
+
+        copied, clipped, skipped = self.m.duplicate_notes_to("Fill In AA", 12)
+
+        self.assertEqual((copied, clipped, skipped), (3, 1, 2))
+        target_start = self.m.style.sections()[1][1]
+        destination = self.m.style.get_notes("Fill In AA", 12)
+        by_pitch = {n.pitch: n for n in destination}
+        self.assertEqual(set(by_pitch), {36, 38, 45, 60, 64})
+        self.assertEqual((by_pitch[36].start, by_pitch[36].end - by_pitch[36].start,
+                          by_pitch[36].velocity), (target_start, 960, 100))
+        self.assertEqual((by_pitch[38].start - target_start,
+                          by_pitch[38].end - by_pitch[38].start), (1920, 960))
+        self.assertEqual((by_pitch[45].start - target_start,
+                          by_pitch[45].end - target_start), (self.m.ppq * 4 - 100,
+                                                             self.m.ppq * 4))
+        self.assertEqual([(n.pitch, n.start, n.end, n.velocity) for n in self.m.notes],
+                         source_before)
+        with self.assertRaises(ValueError):
+            self.m.duplicate_notes_to("Main A", 11)
+
+        self.assertTrue(self.m.undo())
+        self.assertEqual(self.m.style.to_bytes(), original)
+
+    def test_copiar_trecho_e_colar_no_ponto_com_cortes_e_desfazer(self):
+        self.m.style.add_note(11, 45, self.t0 + 1800, 1000, 77)
+        self.m.style.add_note(11, 46, self.t0 + 2600, 600, 88)
+        self.m.load_notes()
+        self.m.set_range(1920, 2880)
+        clipboard = self.m.copy_range_notes()
+        self.assertEqual({pitch: (offset, duration, velocity)
+                          for pitch, offset, duration, velocity in clipboard},
+                         {38: (0, 960, 90), 45: (0, 880, 77), 46: (680, 280, 88)})
+        original = self.m.style.to_bytes()
+        source_before = [(n.pitch, n.start, n.end, n.velocity)
+                         for n in self.m.notes if n.start < self.t0 + 3000]
+
+        copied, clipped, skipped = self.m.paste_notes_at(clipboard, self.t0 + 4800)
+        self.assertEqual((copied, clipped, skipped), (3, 0, 0))
+        pasted = [n for n in self.m.style.get_notes("Main A", 11)
+                  if self.t0 + 4800 <= n.start < self.t0 + 6000]
+        self.assertEqual({n.pitch: (n.start - self.t0 - 4800, n.end - n.start, n.velocity)
+                          for n in pasted},
+                         {38: (0, 960, 90), 45: (0, 880, 77), 46: (680, 280, 88)})
+        self.assertEqual([(n.pitch, n.start, n.end, n.velocity)
+                          for n in self.m.style.get_notes("Main A", 11)
+                          if n.start < self.t0 + 3000], source_before)
+        self.assertTrue(self.m.undo())
+        self.assertEqual(self.m.style.to_bytes(), original)
+
+        copied, clipped, skipped = self.m.paste_notes_at(
+            clipboard, self.t1 - self.m.snap)
+        self.assertEqual((copied, clipped, skipped), (2, 2, 1))
+        self.assertTrue(self.m.undo())
+        self.assertEqual(self.m.style.to_bytes(), original)
 
 
 class TestTrecho(Base):
@@ -148,6 +236,12 @@ class TestImportSemTk(unittest.TestCase):
         self.assertEqual(editor_sty.nome_nota(60), "C3")        # convenção Yamaha: C3 = 60
         self.assertEqual(editor_sty.nome_nota(61), "C#3")
         self.assertEqual(set(editor_sty.PALETTES["claro"]), set(editor_sty.PALETTES["escuro"]))
+
+    def test_nomes_gm_so_para_banco_padrao_e_canais_melodicos(self):
+        self.assertEqual(len(GM_PROGRAM_NAMES), 128)
+        self.assertEqual(gm_program_name(11, 0, 0, 0), "Acoustic Grand Piano")
+        self.assertIsNone(gm_program_name(11, 0, 62, 0))
+        self.assertIsNone(gm_program_name(9, 0, 0, 0))
 
 
 if __name__ == "__main__":

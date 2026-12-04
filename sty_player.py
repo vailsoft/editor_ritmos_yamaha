@@ -1,4 +1,4 @@
-"""sty_player.py - toca uma seção de um ritmo (.sty) por MIDI, em loop.
+"""sty_player.py - reproduz seções de um ritmo (.sty) por MIDI, em loop.
 
 É uma PRÉVIA: envia as notas da seção para a porta MIDI escolhida (por exemplo,
 o teclado via USB). Não aplica o CASM, então o acompanhamento não segue acordes.
@@ -32,15 +32,17 @@ def tempo_bpm(style, default=120.0):
     return default
 
 
-def setup_messages(style, channel=None, out_channel=None):
+def setup_messages(style, channel=None, out_channel=None, channels=None):
     """Timbre/volume/pan definidos no início do arquivo (antes da 1ª seção)."""
     first = style.sections()[0][1]
+    allowed = set(channels) if channels is not None else None
     out = []
     for e in style.events:
         if e.tick >= first:
             break
         if e.kind == "ch" and (e.status & 0xF0) in CHANNEL_MSGS \
-                and (channel is None or (e.status & 0x0F) == channel - 1):
+                and (channel is None or e.channel == channel) \
+                and (allowed is None or e.channel in allowed):
             st = e.status
             if channel is not None and out_channel:
                 st = (st & 0xF0) | (out_channel - 1)
@@ -48,8 +50,15 @@ def setup_messages(style, channel=None, out_channel=None):
     return out
 
 
+def timbre_messages(style, channel, out_channel=None):
+    """Mensagens de banco e programa do canal, antes da primeira seção."""
+    return [msg for msg in setup_messages(style, channel, out_channel)
+            if msg[0] & 0xF0 == 0xC0
+            or (msg[0] & 0xF0 == 0xB0 and msg[1] in (0, 32))]
+
+
 def build_schedule(style, section, channel=None, bpm=None, send_setup=True,
-                   out_channel=None, range_ticks=None, start_tick=None):
+                   out_channel=None, range_ticks=None, start_tick=None, channels=None):
     """Monta a sequência da seção.
 
     channel     : 1 a 16 para tocar só esse canal (None = todos)
@@ -58,9 +67,11 @@ def build_schedule(style, section, channel=None, bpm=None, send_setup=True,
     out_channel : redireciona o canal tocado para outro (só com 'channel')
     range_ticks : (início, fim) em ticks desde o começo da seção: toca só esse trecho
     start_tick  : tick da seção em que a 1ª volta começa (as seguintes voltam ao início)
+    channels    : conjunto de canais MIDI permitidos (None = todos)
     """
     secs = style.sections()
     name, t0, t1 = next(s for s in secs if s[0] == section)
+    channels = set(channels) if channels is not None else None
     bpm = bpm or tempo_bpm(style)
     spt = 60.0 / (bpm * style.ppq)                # segundos por tick
     sec_len = t1 - t0
@@ -72,7 +83,8 @@ def build_schedule(style, section, channel=None, bpm=None, send_setup=True,
     a0, a1 = t0 + r0, t0 + r1                     # o mesmo trecho em ticks absolutos
 
     def keep(status):
-        return channel is None or (status & 0x0F) == channel - 1
+        ch = (status & 0x0F) + 1
+        return (channel is None or ch == channel) and (channels is None or ch in channels)
 
     def remap(status):
         if channel is not None and out_channel:
@@ -92,7 +104,7 @@ def build_schedule(style, section, channel=None, bpm=None, send_setup=True,
             items.append(((max(e.tick, a0) - a0) * spt, 1, bytes([remap(e.status)]) + e.data))
     items.sort(key=lambda x: (x[0], x[1]))
 
-    setup = setup_messages(style, channel, out_channel) if send_setup else []
+    setup = setup_messages(style, channel, out_channel, channels) if send_setup else []
     start = 0.0
     if start_tick and not range_ticks:
         start = max(0, min(start_tick, sec_len - 1)) * spt
@@ -118,7 +130,7 @@ def match_input_port(out_name, in_names):
 
 
 def parse_midi_in(msg):
-    """('on', altura, velocity) | ('off', altura) | ('clear',) | None."""
+    """Interpreta notas, controles MIDI e comandos de limpeza da entrada."""
     if not msg:
         return None
     k = msg[0] & 0xF0
@@ -126,8 +138,11 @@ def parse_midi_in(msg):
         return ("on", msg[1], msg[2]) if msg[2] > 0 else ("off", msg[1])
     if k == 0x80 and len(msg) >= 2:
         return ("off", msg[1])
-    if k == 0xB0 and len(msg) >= 2 and msg[1] in (120, 123):   # all sound/notes off
-        return ("clear",)
+    if k == 0xB0 and len(msg) >= 2:
+        if msg[1] in (120, 123):                               # all sound/notes off
+            return ("clear",)
+        if len(msg) >= 3:
+            return ("cc", (msg[0] & 0x0F) + 1, msg[1], msg[2])
     return None
 
 
@@ -206,78 +221,222 @@ def rtmidi_available():
 
 class Player:
     """Toca a Schedule em loop numa thread. A sequência pode ser trocada
-    durante a reprodução (set_schedule): vale a partir da próxima volta."""
+    durante a reprodução (set_schedule); mudanças imediatas preservam a posição atual."""
 
     def __init__(self, out):
         self.out = out
         self._sched = None
         self._pos = None                     # (início da volta, Schedule da volta)
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._pause_requested = threading.Event()
+        self._pause_ack = threading.Event()
+        self._resume_ack = threading.Event()
+        self._schedule_lock = threading.Lock()
+        self._schedule_changed = threading.Event()
+        self._change_position = None
+        self._paused_total = 0.0
+        self._paused_position = None
         self._thread = None
 
     @property
     def playing(self):
         return self._thread is not None and self._thread.is_alive()
 
-    def set_schedule(self, sched):
-        self._sched = sched
+    @property
+    def paused(self):
+        return self.playing and self._pause_ack.is_set()
+
+    def set_schedule(self, sched, immediate=False):
+        with self._schedule_lock:
+            self._sched = sched
+            if immediate and self.playing:
+                self._schedule_changed.set()
+        if immediate and self.playing:
+            self._wake.set()
 
     def position(self):
         """(segundos desde o início da volta, Schedule da volta) ou None."""
         p = self._pos
         if not self.playing or p is None:
             return None
+        if self.paused and self._paused_position is not None:
+            return self._paused_position
         t0, s = p
-        return min(time.perf_counter() - t0, s.length), s   # s.offset: início do trecho
+        t = time.perf_counter() - self._paused_total - t0
+        return max(0.0, min(t, s.length)), s                 # s.offset: início do trecho
 
     def play(self, sched):
         self.stop()
-        self._sched = sched
+        with self._schedule_lock:
+            self._sched = sched
+            self._schedule_changed.clear()
+            self._change_position = None
         self._pos = None
+        self._paused_total = 0.0
+        self._paused_position = None
+        self._pause_requested.clear()
+        self._pause_ack.clear()
+        self._resume_ack.clear()
         self._stop.clear()
+        self._wake.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def pause(self):
+        if not self.playing:
+            return False
+        if self.paused:
+            return True
+        self._resume_ack.clear()
+        self._pause_requested.set()
+        self._wake.set()
+        return self._pause_ack.wait(timeout=2)
+
+    def resume(self):
+        if not self.playing or not self.paused:
+            return False
+        self._resume_ack.clear()
+        self._pause_requested.clear()
+        self._wake.set()
+        return self._resume_ack.wait(timeout=2)
+
     def stop(self):
         self._stop.set()
+        self._pause_requested.clear()
+        self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
             self._thread = None
-
-    def _wait(self, target):
-        while True:
-            rem = target - time.perf_counter()
-            if rem <= 0:
-                return not self._stop.is_set()
-            if self._stop.wait(rem):
-                return False
+        self._pause_ack.clear()
+        self._resume_ack.clear()
+        self._paused_position = None
 
     def _run(self):
         used = set()
+        active = {}
+
+        def send(msg):
+            self.out.send(msg)
+            status, channel = msg[0], msg[0] & 0x0F
+            used.add(channel)
+            kind = status & 0xF0
+            if kind == NOTE_ON and len(msg) >= 3:
+                if msg[2] > 0:
+                    active[(channel, msg[1])] = msg[2]
+                else:
+                    active.pop((channel, msg[1]), None)
+            elif kind == NOTE_OFF and len(msg) >= 2:
+                active.pop((channel, msg[1]), None)
+
+        def wait_until(target, t0, sched):
+            while True:
+                if self._stop.is_set():
+                    return False
+                with self._schedule_lock:
+                    if self._schedule_changed.is_set():
+                        elapsed = time.perf_counter() - self._paused_total - t0
+                        self._change_position = (max(0.0, min(elapsed, sched.length)), sched)
+                        return "change"
+                if self._pause_requested.is_set():
+                    pause_started = time.perf_counter()
+                    elapsed = pause_started - self._paused_total - t0
+                    self._paused_position = (max(0.0, min(elapsed, sched.length)), sched)
+                    for channel, pitch in list(active):
+                        self.out.send(bytes([NOTE_OFF | channel, pitch, 0]))
+                    self._pause_ack.set()
+                    while self._pause_requested.is_set() and not self._stop.is_set():
+                        self._wake.wait()
+                        self._wake.clear()
+                    if self._stop.is_set():
+                        return False
+                    self._paused_total += time.perf_counter() - pause_started
+                    self._paused_position = None
+                    for (channel, pitch), velocity in list(active.items()):
+                        self.out.send(bytes([NOTE_ON | channel, pitch, velocity]))
+                    self._pause_ack.clear()
+                    self._resume_ack.set()
+                    continue
+                remaining = target - (time.perf_counter() - self._paused_total)
+                if remaining <= 0:
+                    return True
+                self._wake.wait(remaining)
+                self._wake.clear()
+
         try:
-            for m in self._sched.setup:
-                self.out.send(m)
-                used.add(m[0] & 0x0F)
             first = True
             while not self._stop.is_set():
-                s = self._sched
-                skip = s.start if first else 0.0    # só a 1ª volta começa no meio
-                first = False
-                t0 = time.perf_counter() - skip
+                changed_position = None
+                with self._schedule_lock:
+                    changed = self._schedule_changed.is_set()
+                    if changed:
+                        self._schedule_changed.clear()
+                        changed_position = self._change_position
+                        self._change_position = None
+                    s = self._sched
+                if changed:
+                    if changed_position is None:
+                        current = self.position()
+                        if current is not None:
+                            changed_position = current
+                if first:
+                    skip = s.start                   # só a 1ª volta começa no meio
+                    for m in s.setup:
+                        send(m)
+                    first = False
+                elif changed_position is None:
+                    skip = 0.0
+                else:
+                    skip = max(0.0, min(changed_position[0], s.length))
+                    for channel, pitch in list(active):
+                        send(bytes([NOTE_OFF | channel, pitch, 0]))
+                    for m in s.setup:
+                        send(m)
+                    restored = {}
+                    for t, m in s.events:
+                        if t >= skip:
+                            break
+                        kind, channel = m[0] & 0xF0, m[0] & 0x0F
+                        key = (channel, m[1]) if len(m) > 1 else None
+                        if kind == NOTE_ON and len(m) >= 3:
+                            if m[2] > 0:
+                                restored[key] = m[2]
+                            else:
+                                restored.pop(key, None)
+                        elif kind == NOTE_OFF and key is not None:
+                            restored.pop(key, None)
+                        else:
+                            send(m)
+                    for (channel, pitch), velocity in restored.items():
+                        send(bytes([NOTE_ON | channel, pitch, velocity]))
+                t0 = time.perf_counter() - self._paused_total - skip
                 self._pos = (t0, s)
+                changed = False
                 for t, m in s.events:
                     if t < skip:
                         if m[0] & 0xF0 not in (NOTE_ON, NOTE_OFF):
-                            self.out.send(m)         # timbre/volume que já valiam
+                            send(m)                   # timbre/volume que já valiam
                         continue
-                    if not self._wait(t0 + t):
+                    result = wait_until(t0 + t, t0, s)
+                    if result == "change":
+                        changed = True
+                        break
+                    if not result:
                         return
-                    self.out.send(m)
-                    used.add(m[0] & 0x0F)
-                if not self._wait(t0 + s.length):
+                    send(m)
+                if changed:
+                    continue
+                result = wait_until(t0 + s.length, t0, s)
+                if result == "change":
+                    continue
+                if not result:
                     return
         finally:
             self._pos = None
+            self._pause_requested.clear()
+            self._pause_ack.clear()
+            self._resume_ack.set()
+            self._paused_position = None
             for ch in used:                       # silencia tudo ao parar
                 try:
                     self.out.send(bytes([0xB0 | ch, 123, 0]))

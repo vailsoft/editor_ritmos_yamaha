@@ -1,3 +1,7 @@
-# Opcional: necessário só para tocar no teclado e receber as teclas dele por MIDI.
+# MIDI: opcional, para tocar no teclado e receber as teclas dele.
 # O Tkinter vem com o Python (no Linux: sudo apt install python3-tk).
 python-rtmidi>=1.5
+
+# Captura o áudio estéreo da entrada padrão para o medidor de duas barras.
+# No Linux com PipeWire/PulseAudio, parec pode ser usado como alternativa.
+sounddevice>=0.4.6

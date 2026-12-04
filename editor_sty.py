@@ -19,8 +19,8 @@ Grade:  de 1/4 até 1/128, com tercinas e "Livre" (1 tick) para ajustes finos
 Teclado: as teclas que você aperta no teclado Yamaha acendem no piano da tela
         (escolha a "Entrada MIDI"; ela é escolhida sozinha junto com a porta de saída).
 Ouvir:  clicar no teclado (à esquerda) ou criar/mover uma nota toca o som no teclado Yamaha.
-Tocar:  escolha a porta MIDI do teclado e clique em Tocar (pip install python-rtmidi).
-        Edições feitas durante a reprodução valem a partir da próxima volta.
+Tocar:  escolha a porta MIDI do teclado e clique em ▶ (pip install python-rtmidi).
+        Edições de notas durante a reprodução valem na próxima volta; filtros de canal são imediatos.
 """
 import dataclasses
 import json
@@ -29,11 +29,13 @@ import shutil
 import sys
 import time
 
+from audio_meter import AudioMeterUnavailable, StereoAudioMeter, db_to_level, amplitude_to_db
 from sty_core import CC_PAN, CC_REVERB, CC_VOLUME, Style
 
 try:
     from sty_player import (MidiIn, MidiOut, Player, build_schedule, match_input_port,
-                            parse_midi_in, rtmidi_available, setup_messages, tempo_bpm)
+                            parse_midi_in, rtmidi_available, setup_messages, tempo_bpm,
+                            timbre_messages)
 except ImportError:
     Player = None
 
@@ -48,6 +50,40 @@ CANAIS = {9: "Rhythm 1", 10: "Rhythm 2", 11: "Bass", 12: "Chord 1",
 NOMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 BLACK = {1, 3, 6, 8, 10}
 ROW, KEYW, RULER_H, EDGE = 14, 56, 26, 6      # alturas/larguras em pixels
+CHANNEL_PREVIEW_H = 76
+GM_PROGRAM_NAMES = tuple("""
+Acoustic Grand Piano|Bright Acoustic Piano|Electric Grand Piano|Honky-tonk Piano|
+Electric Piano 1|Electric Piano 2|Harpsichord|Clavi|Celesta|Glockenspiel|Music Box|
+Vibraphone|Marimba|Xylophone|Tubular Bells|Dulcimer|Drawbar Organ|Percussive Organ|
+Rock Organ|Church Organ|Reed Organ|Accordion|Harmonica|Tango Accordion|
+Acoustic Guitar (nylon)|Acoustic Guitar (steel)|Electric Guitar (jazz)|
+Electric Guitar (clean)|Electric Guitar (muted)|Overdriven Guitar|Distortion Guitar|
+Guitar Harmonics|Acoustic Bass|Electric Bass (finger)|Electric Bass (pick)|
+Fretless Bass|Slap Bass 1|Slap Bass 2|Synth Bass 1|Synth Bass 2|Violin|Viola|Cello|
+Contrabass|Tremolo Strings|Pizzicato Strings|Orchestral Harp|Timpani|
+String Ensemble 1|String Ensemble 2|SynthStrings 1|SynthStrings 2|Choir Aahs|
+Voice Oohs|Synth Voice|Orchestra Hit|Trumpet|Trombone|Tuba|Muted Trumpet|
+French Horn|Brass Section|SynthBrass 1|SynthBrass 2|Soprano Sax|Alto Sax|Tenor Sax|
+Baritone Sax|Oboe|English Horn|Bassoon|Clarinet|Piccolo|Flute|Recorder|Pan Flute|
+Blown Bottle|Shakuhachi|Whistle|Ocarina|Lead 1 (square)|Lead 2 (sawtooth)|
+Lead 3 (calliope)|Lead 4 (chiff)|Lead 5 (charang)|Lead 6 (voice)|Lead 7 (fifths)|
+Lead 8 (bass + lead)|Pad 1 (new age)|Pad 2 (warm)|Pad 3 (polysynth)|Pad 4 (choir)|
+Pad 5 (bowed)|Pad 6 (metallic)|Pad 7 (halo)|Pad 8 (sweep)|FX 1 (rain)|
+FX 2 (soundtrack)|FX 3 (crystal)|FX 4 (atmosphere)|FX 5 (brightness)|
+FX 6 (goblins)|FX 7 (echoes)|FX 8 (sci-fi)|Sitar|Banjo|Shamisen|Koto|Kalimba|
+Bag pipe|Fiddle|Shanai|Tinkle Bell|Agogo|Steel Drums|Woodblock|Taiko Drum|
+Melodic Tom|Synth Drum|Reverse Cymbal|Guitar Fret Noise|Breath Noise|Seashore|
+Bird Tweet|Telephone Ring|Helicopter|Applause|Gunshot
+""".replace("\n", "").split("|"))
+
+
+def gm_program_name(channel, bank_msb, bank_lsb, program):
+    """GM names are reliable only for the standard bank and melodic channels."""
+    if bank_msb != 0 or bank_lsb != 0 or channel in (9, 10):
+        return None
+    return GM_PROGRAM_NAMES[program] if 0 <= program < len(GM_PROGRAM_NAMES) else None
+
+
 # grade = fração de uma semínima (None = livre, 1 tick)
 GRADES = {"1/4": 1, "1/8": 1 / 2, "1/16": 1 / 4, "1/32": 1 / 8, "1/64": 1 / 16, "1/128": 1 / 32,
           "1/8 tercina": 1 / 3, "1/16 tercina": 1 / 6, "1/32 tercina": 1 / 12,
@@ -140,6 +176,7 @@ class Model:
         self.range = None          # trecho selecionado (ticks desde o início da seção)
         self.start = None          # onde começar a tocar (ticks desde o início da seção)
         self.vel = 100
+        self._record_undo = False
 
     @property
     def ppq(self):
@@ -218,6 +255,89 @@ class Model:
     def counts(self):
         return self.style.notes_per_channel(self.sec[1], self.sec[2])
 
+    def copy_range_notes(self):
+        """Copia notas do canal atual que intersectam o trecho selecionado."""
+        if not self.range:
+            return None
+        start, end = self.range
+        absolute_start, absolute_end = self.sec[1] + start, self.sec[1] + end
+        copies = []
+        for note in self.notes:
+            note_start = max(note.start, absolute_start)
+            note_end = min(note.end, absolute_end)
+            if note_end > note_start:
+                copies.append((note.pitch, note_start - absolute_start,
+                               note_end - note_start, note.velocity))
+        return tuple(copies)
+
+    def paste_notes_at(self, clipboard, tick):
+        """Cola notas alinhando o início do trecho ao tick e devolve (coladas, cortadas, ignoradas)."""
+        if not clipboard:
+            return 0, 0, 0
+        t0, t1 = self.sec[1], self.sec[2]
+        section_length = t1 - t0
+        offset = round((int(tick) - t0) / self.snap) * self.snap
+        offset = max(0, min(offset, section_length))
+        copies, clipped, skipped = [], 0, 0
+        for pitch, relative_start, duration, velocity in clipboard:
+            start = offset + relative_start
+            if start >= section_length:
+                skipped += 1
+                continue
+            end = start + duration
+            if end > section_length:
+                end = section_length
+                clipped += 1
+            if end <= start:
+                skipped += 1
+                continue
+            copies.append((pitch, start, end - start, velocity))
+
+        if copies:
+            self.push_undo()
+            added = [self.style.add_note(self.ch, pitch, t0 + start, duration, velocity)
+                     for pitch, start, duration, velocity in copies]
+            self.notes.extend(added)
+            self.sel = added[-1]
+            self.dirty = True
+        return len(copies), clipped, skipped
+
+    def duplicate_notes_to(self, section, channel):
+        """Copia as notas atuais para outra seção/canal e devolve (copiadas, cortadas, ignoradas)."""
+        if not 1 <= channel <= 16:
+            raise ValueError("O canal de destino deve estar entre 1 e 16.")
+        destination = next((s for s in self.style.sections() if s[0] == section), None)
+        if destination is None:
+            raise ValueError(f"Seção de destino inválida: {section}")
+        if (section, channel) == (self.sec[0], self.ch):
+            raise ValueError("A origem e o destino não podem ser iguais.")
+
+        _, dest_start, dest_end = destination
+        dest_length = dest_end - dest_start
+        copies, clipped, skipped = [], 0, 0
+        for note in self.notes:
+            relative_start = note.start - self.sec[1]
+            duration = note.end - note.start
+            if relative_start >= dest_length:
+                skipped += 1
+                continue
+            relative_end = relative_start + duration
+            if relative_end > dest_length:
+                relative_end = dest_length
+                clipped += 1
+            if relative_end <= relative_start:
+                skipped += 1
+                continue
+            copies.append((note.pitch, relative_start, relative_end - relative_start,
+                           note.velocity))
+
+        if copies:
+            self.push_undo()
+            for pitch, relative_start, duration, velocity in copies:
+                self.style.add_note(channel, pitch, dest_start + relative_start, duration, velocity)
+            self.dirty = True
+        return len(copies), clipped, skipped
+
     # ---- desfazer ----
     def push_undo(self):
         self.undo_stack.append([dataclasses.replace(e) for e in self.style.events])
@@ -294,6 +414,32 @@ class Model:
             self.style.normalize()
         self.drag = None
 
+    def begin_recording(self):
+        self._record_undo = False
+
+    def add_recorded_note(self, start, end, pitch, velocity):
+        """Adiciona uma nota gravada, em ticks relativos à seção atual."""
+        if not self.sec:
+            return False
+        length = self.sec[2] - self.sec[1]
+        if start >= length:
+            return False
+        start = max(0, int(start))
+        end = min(length, max(start + 1, int(end)))
+        pitch = max(0, min(127, int(pitch)))
+        velocity = max(1, min(127, int(velocity)))
+        if not self._record_undo:
+            self.push_undo()
+            self._record_undo = True
+        note = self.style.add_note(self.ch, pitch, self.sec[1] + start, end - start, velocity)
+        self.notes.append(note)
+        self.sel = note
+        self.dirty = True
+        return True
+
+    def end_recording(self):
+        self._record_undo = False
+
     def delete_selected(self):
         if not self.sel:
             return False
@@ -320,9 +466,11 @@ class Model:
 
     # ---- mixer: volume, pan e reverb por canal (valores no início de cada seção) ----
     def mixer_channels(self):
-        """Canais 9-16 (partes do ritmo) mais qualquer outro que tenha notas ou volume na seção."""
+        """Canais 9-16 mais os que têm notas ou algum controle do mixer na seção."""
         usados = set(self.style.notes_per_channel(self.sec[1], self.sec[2]))
-        usados |= {c for c in range(1, 17) if self.style.get_volume(self.sec[0], c) is not None}
+        usados |= {c for c in range(1, 17)
+                   if any(self.style.get_cc(self.sec[0], c, cc)
+                          is not None for cc, _, _ in MIX_PARAMS.values())}
         return sorted(set(range(9, 17)) | usados)
 
     def param_value(self, ch, param):
@@ -342,6 +490,9 @@ class Model:
                  and (nome == self.sec[0] or self.style.uses_channel(nome, ch))]
         if not alvos:
             return None
+        value = max(0, min(127, int(value)))
+        if all(self.style.get_cc(nome, ch, cc) == value for nome in alvos):
+            return value
         now = time.monotonic()
         if now - self._vol_t > 0.6:            # um gesto novo = um passo de "desfazer"
             self.push_undo()
@@ -349,7 +500,7 @@ class Model:
         for nome in alvos:
             self.style.set_cc(nome, ch, cc, value)
         self.dirty = True
-        return max(0, min(127, int(value)))
+        return value
 
     def volume(self, ch):
         return self.param_value(ch, "volume")
@@ -371,9 +522,12 @@ if tk is not None:
         def __init__(self, path=None):
             super().__init__()
             self.title("Editor de ritmos Yamaha (.sty)")
-            self.geometry("1300x780")
-            self.minsize(1050, 600)
-            self.theme = load_config().get("theme", "claro")
+            screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
+            width, height = min(1500, screen_w - 40), min(900, screen_h - 80)
+            self.geometry(f"{width}x{height}")
+            self.minsize(min(1050, width), min(600, height))
+            config = load_config()
+            self.theme = config.get("theme", "claro")
             if self.theme not in PALETTES:
                 self.theme = "claro"
             self.pal = PALETTES[self.theme]
@@ -389,7 +543,28 @@ if tk is not None:
             self._rd = None                       # arrasto na régua
             self.midi_in, self._in_polling = None, False
             self._kb_down = {}                    # teclas apertadas no teclado -> velocity
+            self._cc_notice_at = {}
+            self._counting_in = False
+            self._count_in_started = 0.0
+            self._count_in_last_beat = -1
+            self._count_in_after = None
+            self._count_in_midi = False
+            self._recording = False
+            self._record_started = 0.0
+            self._record_bpm = 120.0
+            self._record_pending = {}
+            self._solo_channels, self._muted_channels = set(), set()
+            self._clipboard, self._paste_pending = None, False
+            self._record_section = None
+            self._record_channel = None
+            self._recorded_notes = False
+            self._preview_channels = []
+            self.audio_meter = None
+            self._audio_shown = [0.0, 0.0]
+            self._audio_after = None
             self.in_var = tk.StringVar()
+            self.out_status_var = tk.StringVar(value="MIDI — SAÍDA: desconectada")
+            self.in_status_var = tk.StringVar(value="MIDI — ENTRADA: desconectada")
             self.show_kb_var = tk.IntVar(value=1)
             self.show_mixer_var = tk.IntVar(value=1)
             self.mix_scope_var = tk.StringVar(value="secao")
@@ -400,12 +575,19 @@ if tk is not None:
             self.scope_var = tk.StringVar(value="Só o canal")
             self.outch_var = tk.StringVar(value="original")
             self.bpm_var = tk.IntVar(value=120)
-            self.setup_var = tk.IntVar(value=1)
+            self.setup_var = tk.IntVar(value=int(bool(config.get("send_setup", False))))
+            self.timbre_info_var = tk.StringVar(value="Timbre do arquivo: não definido")
             self._build()
             self.apply_theme()
+            self._start_audio_meter()
             self.bind("<Control-z>", lambda e: self.do_undo())
             self.bind("<Control-s>", lambda e: self.do_save())
             self.bind("<Control-S>", lambda e: self.do_save_as())
+            self.bind("<Control-c>", self.copy_selected_range)
+            self.bind("<Control-C>", self.copy_selected_range)
+            self.bind("<Control-v>", self.start_paste)
+            self.bind("<Control-V>", self.start_paste)
+            self.bind("<Escape>", self.cancel_paste)
             self.bind("<Delete>", self.on_delete_key)
             self.bind("<BackSpace>", self.on_delete_key)
             self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -430,69 +612,99 @@ if tk is not None:
             g = ttk.Frame(parent)
             ttk.Label(g, text=title, style=cap_style).pack(anchor="w")
             row = ttk.Frame(g)
-            row.pack(anchor="w", pady=(4, 0))
+            row.pack(anchor="w", pady=(2, 0))
             return g, row
 
         def _build(self):
             self._combos = []
             # ---- cabeçalho: arquivo / edição / tema ----
-            head = ttk.Frame(self, padding=(14, 12, 14, 6))
+            head = ttk.Frame(self, padding=(14, 6, 14, 0))
             head.pack(side="top", fill="x")
             g, row = self._group(head, "ARQUIVO")
             g.pack(side="left")
             for txt, cmd in (("Novo em branco", self.do_new), ("Abrir", self.do_open),
                              ("Salvar", self.do_save), ("Salvar como", self.do_save_as)):
-                ttk.Button(row, text=txt, command=cmd).pack(side="left", padx=(0, 6))
-            ttk.Separator(head, orient="vertical").pack(side="left", fill="y", padx=16)
+                ttk.Button(row, text=txt, command=cmd).pack(side="left", padx=(0, 4))
+            ttk.Separator(head, orient="vertical").pack(side="left", fill="y", padx=10)
             g, row = self._group(head, "EDIÇÃO")
             g.pack(side="left")
-            ttk.Button(row, text="Desfazer", command=self.do_undo).pack(side="left", padx=(0, 14))
-            ttk.Label(row, text="Grade").pack(side="left", padx=(0, 6))
+            ttk.Button(row, text="Desfazer", command=self.do_undo).pack(side="left", padx=(0, 8))
+            ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=8)
+            ttk.Label(row, text="Grade").pack(side="left", padx=(0, 5))
             cb = self._combo(row, textvariable=self.snap_var, values=list(GRADES), width=13)
             cb.pack(side="left")
             cb.bind("<<ComboboxSelected>>", self.on_snap)
-            ttk.Label(row, text="Velocity").pack(side="left", padx=(14, 6))
+            ttk.Label(row, text="Velocity").pack(side="left", padx=(12, 5))
             self.vel_box = ttk.Spinbox(row, from_=1, to=127, width=4, textvariable=self.vel_var,
                                        command=self.on_vel)
             self.vel_box.pack(side="left")
             self.vel_box.bind("<Return>", lambda e: self.on_vel())
-            ttk.Label(row, text="Zoom").pack(side="left", padx=(14, 6))
+            ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=12)
+            ttk.Label(row, text="Zoom").pack(side="left", padx=(0, 5))
             ttk.Button(row, text="\u2212", width=3, style="Tool.TButton",
-                       command=lambda: self.zoom(0.8)).pack(side="left")
+                       command=lambda: self.zoom(0.8)).pack(side="left", padx=(0, 3))
             ttk.Button(row, text="+", width=3, style="Tool.TButton",
-                       command=lambda: self.zoom(1.25)).pack(side="left", padx=(4, 0))
+                       command=lambda: self.zoom(1.25)).pack(side="left")
             self.theme_btn = ttk.Button(head, text="Modo escuro", command=self.toggle_theme)
             self.theme_btn.pack(side="right", anchor="s")
 
             # ---- reprodução ----
-            tr = ttk.Frame(self, padding=(14, 4, 14, 12))
+            tr = ttk.Frame(self, padding=(14, 0, 14, 8))
             tr.pack(side="top", fill="x")
             g, row = self._group(tr, "REPRODUÇÃO")
             g.pack(side="left")
-            self.play_btn = ttk.Button(row, text="\u25b6  Tocar", style="Accent.TButton", width=10,
+            self.play_btn = ttk.Button(row, text="\u25b6", style="Accent.TButton", width=3,
                                        command=self.toggle_play)
-            self.play_btn.pack(side="left", padx=(0, 16))
-            ttk.Label(row, text="BPM").pack(side="left", padx=(0, 6))
+            self.play_btn.pack(side="left", padx=(0, 2))
+            self.record_btn = ttk.Button(row, text="\u25cf", style="Record.TButton", width=3,
+                                         command=self.toggle_recording)
+            self.record_btn.pack(side="left", padx=(0, 2))
+            self.pause_btn = ttk.Button(row, text="\u23f8", style="Tool.TButton", width=3,
+                                        command=self.toggle_pause, state="disabled")
+            self.pause_btn.pack(side="left", padx=(0, 2))
+            self.stop_btn = ttk.Button(row, text="\u25a0", style="Stop.TButton", width=3,
+                                       command=self.stop_play, state="disabled")
+            self.stop_btn.pack(side="left", padx=(0, 10))
+            ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=(0, 10))
+            ttk.Label(row, text="BPM").pack(side="left", padx=(0, 5))
             bpm = ttk.Spinbox(row, from_=30, to=300, width=5, textvariable=self.bpm_var,
                               command=self.rebuild_schedule)
-            bpm.pack(side="left")
+            bpm.pack(side="left", padx=(0, 3))
             bpm.bind("<Return>", lambda e: self.rebuild_schedule())
-            ttk.Label(row, text="Tocar").pack(side="left", padx=(16, 6))
+            ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=10)
+            ttk.Label(row, text="Tocar").pack(side="left", padx=(0, 5))
             sc = self._combo(row, textvariable=self.scope_var, width=13,
                              values=["Só o canal", "Seção inteira"])
             sc.pack(side="left")
-            sc.bind("<<ComboboxSelected>>", lambda e: self.rebuild_schedule())
-            ttk.Label(row, text="Canal de saída").pack(side="left", padx=(16, 6))
+            sc.bind("<<ComboboxSelected>>", lambda e: self.rebuild_schedule(immediate=True))
+            ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=10)
+            ttk.Label(row, text="Canal de saída").pack(side="left", padx=(0, 5))
             oc = self._combo(row, textvariable=self.outch_var, width=9,
                              values=["original"] + [str(i) for i in range(1, 17)])
             oc.pack(side="left")
-            oc.bind("<<ComboboxSelected>>", lambda e: self.rebuild_schedule())
-            ttk.Checkbutton(row, text="Seguir", variable=self.follow_var).pack(side="left", padx=(18, 0))
-            ttk.Checkbutton(row, text="Enviar timbres do arquivo", variable=self.setup_var).pack(
-                side="left", padx=(14, 0))
-            ttk.Button(row, text="Limpar trecho", command=self.on_ruler_clear).pack(side="left", padx=(18, 0))
-            ttk.Checkbutton(row, text="Mixer", variable=self.show_mixer_var,
-                            command=self.toggle_mixer).pack(side="left", padx=(18, 0))
+            oc.bind("<<ComboboxSelected>>", lambda e: self.rebuild_schedule(immediate=True))
+            ttk.Checkbutton(row, text="Seguir", variable=self.follow_var).pack(side="left", padx=(12, 0))
+            row2 = ttk.Frame(g)
+            row2.pack(anchor="w", pady=(8, 0))
+            ttk.Label(row2, text="MIDI").pack(side="left", padx=(0, 7))
+            ttk.Checkbutton(row2, text="Enviar timbre do ritmo ao teclado",
+                            variable=self.setup_var, command=self.save_setup_preference).pack(
+                side="left", padx=(0, 6))
+            ttk.Button(row2, text="Aplicar timbre ao teclado",
+                       command=self.apply_channel_timbre).pack(side="left", padx=(0, 10))
+            ttk.Separator(row2, orient="vertical").pack(side="left", fill="y", padx=(0, 10))
+            ttk.Label(row2, text="SEÇÃO").pack(side="left", padx=(0, 7))
+            ttk.Button(row2, text="Limpar trecho", command=self.on_ruler_clear).pack(
+                side="left", padx=(0, 6))
+            ttk.Checkbutton(row2, text="Mixer", variable=self.show_mixer_var,
+                            command=self.toggle_mixer).pack(side="left", padx=(0, 10))
+            ttk.Separator(row2, orient="vertical").pack(side="left", fill="y", padx=(0, 10))
+            ttk.Label(row2, text="NOTAS").pack(side="left", padx=(0, 7))
+            ttk.Button(row2, text="Duplicar notas...", command=self.duplicate_notes_dialog).pack(
+                side="left", padx=(0, 6))
+            ttk.Button(row2, text="Copiar trecho", command=self.copy_selected_range).pack(
+                side="left", padx=(0, 6))
+            ttk.Button(row2, text="Colar", command=self.start_paste).pack(side="left")
 
             ttk.Label(self, textvariable=self.status, style="Status.TLabel", anchor="w").pack(
                 side="bottom", fill="x")
@@ -510,14 +722,18 @@ if tk is not None:
             self.seclist.bind("<<ListboxSelect>>", self.on_section)
             ttk.Label(left, text="CANAL", style="SideCaption.TLabel").pack(anchor="w")
             self.chbox = self._combo(left, width=28)
-            self.chbox.pack(fill="x", pady=(5, 14))
+            self.chbox.pack(fill="x", pady=(5, 4))
             self.chbox.bind("<<ComboboxSelected>>", self.on_channel)
-            ttk.Label(left, text="MIDI \u2014 SAÍDA", style="SideCaption.TLabel").pack(anchor="w")
+            ttk.Label(left, textvariable=self.timbre_info_var, style="SideCaption.TLabel",
+                      wraplength=220, justify="left").pack(anchor="w", pady=(0, 14))
+            ttk.Label(left, textvariable=self.out_status_var,
+                      style="SideCaption.TLabel").pack(anchor="w")
             self.port_cb = self._combo(left, textvariable=self.port_var, width=28)
             self.port_cb.pack(fill="x", pady=(5, 6))
             self.port_cb.bind("<<ComboboxSelected>>", self.on_port)
             ttk.Button(left, text="Atualizar portas", command=self.refresh_ports).pack(fill="x", pady=(0, 14))
-            ttk.Label(left, text="MIDI \u2014 ENTRADA", style="SideCaption.TLabel").pack(anchor="w")
+            ttk.Label(left, textvariable=self.in_status_var,
+                      style="SideCaption.TLabel").pack(anchor="w")
             self.in_cb = self._combo(left, textvariable=self.in_var, width=28)
             self.in_cb.pack(fill="x", pady=(5, 8))
             self.in_cb.bind("<<ComboboxSelected>>", self.on_in_port)
@@ -542,9 +758,30 @@ if tk is not None:
             self.hbar = ttk.Scrollbar(right, orient="horizontal", command=self._xview)
             self.hbar.grid(row=2, column=1, sticky="ew")
             self.roll.config(xscrollcommand=self._xset, yscrollcommand=self._yset)
+            ttk.Label(right, text="CANAIS   S: Solo   M: Mudo",
+                      style="Caption.TLabel").grid(row=0, column=3, sticky="w", padx=(8, 0))
+            self.channel_preview = tk.Canvas(right, width=194, highlightthickness=0,
+                                             yscrollincrement=CHANNEL_PREVIEW_H)
+            self.channel_preview.grid(row=1, column=3, rowspan=2, sticky="ns", padx=(8, 0))
+            self.channel_preview_vbar = ttk.Scrollbar(
+                right, orient="vertical", command=self.channel_preview.yview)
+            self.channel_preview_vbar.grid(row=1, column=4, rowspan=2, sticky="ns")
+            self.channel_preview.configure(yscrollcommand=self.channel_preview_vbar.set)
+            self.channel_preview.bind("<Button-1>", self.on_channel_preview_click)
+            self.channel_preview.bind("<MouseWheel>", self.on_channel_preview_wheel)
+            self.channel_preview.bind("<Button-4>", self.on_channel_preview_wheel)
+            self.channel_preview.bind("<Button-5>", self.on_channel_preview_wheel)
+            ttk.Label(right, text="ÁUDIO  L/R", style="Caption.TLabel").grid(
+                row=0, column=5, sticky="w", padx=(10, 0))
+            self.audio_meter_canvas = tk.Canvas(
+                right, width=122, height=380, highlightthickness=0)
+            self.audio_meter_canvas.grid(row=1, column=5, rowspan=2, sticky="ns", padx=(10, 0))
+            self.audio_meter_canvas.bind("<Enter>", self._audio_meter_help)
+            self.audio_meter_canvas.bind("<Button-1>", self._audio_meter_help)
+            self.audio_meter_canvas.bind("<Configure>", lambda _e: self._draw_audio_meter())
 
             self.mixer = ttk.Frame(right, style="Mixer.TFrame", padding=(14, 10))
-            self.mixer.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+            self.mixer.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(10, 0))
             top = ttk.Frame(self.mixer, style="Mixer.TFrame")
             top.pack(fill="x")
             self.mix_title = ttk.Label(top, text="MIXER", style="MixCaption.TLabel")
@@ -583,11 +820,77 @@ if tk is not None:
                 w.bind("<Button-4>", self.on_wheel)
                 w.bind("<Button-5>", self.on_wheel)
 
+        def _start_audio_meter(self):
+            try:
+                self.audio_meter = StereoAudioMeter()
+                self.audio_meter.start()
+            except AudioMeterUnavailable as ex:
+                self.audio_meter = None
+                self.status.set(f"Medidor de áudio indisponível: {ex}")
+                self._draw_audio_meter()
+                return
+            self._update_audio_meter()
+
+        def _update_audio_meter(self):
+            if self.audio_meter is None:
+                return
+            targets = [db_to_level(amplitude_to_db(level))
+                       for level in self.audio_meter.levels()]
+            for index, target in enumerate(targets):
+                speed = 0.65 if target > self._audio_shown[index] else 0.16
+                self._audio_shown[index] += (target - self._audio_shown[index]) * speed
+            self._draw_audio_meter()
+            self._audio_after = self.after(30, self._update_audio_meter)
+
+        def _draw_audio_meter(self):
+            canvas = self.audio_meter_canvas
+            canvas.delete("all")
+            p = self.pal
+            width = max(int(canvas.cget("width")), canvas.winfo_width())
+            height = max(int(canvas.cget("height")), canvas.winfo_height())
+            top, bottom = 30, height - 14
+            segments = 48
+            gap = 2
+            segment_height = (bottom - top - (segments - 1) * gap) / segments
+            bar_width = 34
+            for channel, x in enumerate((width * 0.19, width * 0.59)):
+                x = int(x)
+                canvas.create_text(x + bar_width / 2, 8, text="L" if channel == 0 else "R",
+                                   anchor="n", fill=p["muted"], font=self._font(10, "bold"))
+                lit = round(self._audio_shown[channel] * segments)
+                for index in range(segments):
+                    y1 = bottom - (index + 1) * segment_height - index * gap
+                    y2 = y1 + segment_height
+                    if index >= 44:
+                        color = "#ef5350"
+                    elif index >= 38:
+                        color = "#ffc107"
+                    else:
+                        color = "#33d17a"
+                    canvas.create_rectangle(
+                        x, y1, x + bar_width, y2,
+                        fill=color if index < lit else p["panel2"],
+                        outline="")
+                canvas.create_rectangle(x - 1, top - 1, x + bar_width + 1, bottom + 1,
+                                        outline=p["border"])
+
+        def _audio_meter_help(self, _=None):
+            if self.audio_meter is None:
+                self.status.set(
+                    "Instale sounddevice e configure a entrada de áudio padrão (ou loopback) do sistema.")
+            else:
+                self.status.set("Nível RMS do áudio estéreo recebido pela entrada padrão do sistema.")
+
         # ---------- tema ----------
         def toggle_theme(self):
             self.apply_theme("escuro" if self.theme == "claro" else "claro")
             cfg = load_config()
             cfg["theme"] = self.theme
+            save_config(cfg)
+
+        def save_setup_preference(self):
+            cfg = load_config()
+            cfg["send_setup"] = bool(self.setup_var.get())
             save_config(cfg)
 
         def apply_theme(self, name=None):
@@ -616,13 +919,20 @@ if tk is not None:
                                         ("Stop.TButton", p["danger"], p["danger_hover"], p["accent_fg"])):
                 st.configure(nome, background=bg, foreground=fg, bordercolor=bg, lightcolor=bg,
                              darkcolor=bg, focuscolor=bg, relief="flat", borderwidth=1,
-                             padding=(8, 5) if nome == "Tool.TButton" else (14, 7))
+                             padding=(6, 3) if nome == "Tool.TButton" else (9, 3))
                 st.map(nome, background=[("pressed", hover), ("active", hover)],
                        bordercolor=[("pressed", hover), ("active", hover)],
                        lightcolor=[("pressed", hover), ("active", hover)],
                        darkcolor=[("pressed", hover), ("active", hover)])
             st.configure("Accent.TButton", font=self._font(10, "bold"))
             st.configure("Stop.TButton", font=self._font(10, "bold"))
+            st.configure("Record.TButton", background=p["btn"], foreground=p["danger"],
+                         bordercolor=p["btn"], lightcolor=p["btn"], darkcolor=p["btn"],
+                         focuscolor=p["btn"], relief="flat", borderwidth=1,
+                         font=self._font(11, "bold"), padding=(6, 3))
+            st.map("Record.TButton", background=[("pressed", p["btn_hover"]),
+                                                  ("active", p["btn_hover"])],
+                   foreground=[("disabled", p["muted"])])
             for nome, bg in (("TCheckbutton", p["bg"]), ("Side.TCheckbutton", p["panel"]),
                              ("Mix.TRadiobutton", p["panel"])):
                 st.configure(nome, background=bg, foreground=p["fg"], focuscolor=bg,
@@ -665,6 +975,9 @@ if tk is not None:
             self.keys.config(bg=p["panel"])
             self.ruler.config(bg=p["ruler_bg"])
             self.corner.config(bg=p["ruler_bg"])
+            self.audio_meter_canvas.config(bg=p["panel"])
+            self.channel_preview.config(bg=p["panel"])
+            self._draw_audio_meter()
             self.theme_btn.config(text="Modo escuro" if self.theme == "claro" else "Modo claro")
             self._style_popdowns()
             self._set_play_button(bool(self.player and self.player.playing))
@@ -685,8 +998,12 @@ if tk is not None:
                     pass
 
         def _set_play_button(self, playing):
-            self.play_btn.config(text="\u25a0  Parar" if playing else "\u25b6  Tocar",
-                                 style="Stop.TButton" if playing else "Accent.TButton")
+            paused = bool(playing and self.player and self.player.paused)
+            blocked = self._counting_in or self._recording
+            self.play_btn.config(text="\u25b6", style="Accent.TButton",
+                                 state="disabled" if blocked or playing and not paused else "normal")
+            self.pause_btn.config(state="normal" if playing and not paused and not blocked else "disabled")
+            self.stop_btn.config(state="normal" if playing and not blocked else "disabled")
 
         # ---------- rolagem sincronizada ----------
         def _yview(self, *a):
@@ -726,6 +1043,7 @@ if tk is not None:
 
         # ---------- arquivo ----------
         def do_open(self):
+            self.stop_recording()
             if not self.confirm_discard():
                 return
             p = filedialog.askopenfilename(filetypes=[("Ritmos Yamaha", "*.sty *.STY"),
@@ -734,6 +1052,7 @@ if tk is not None:
                 self.open_path(p)
 
         def open_path(self, p):
+            self.stop_recording()
             try:
                 self.m.load(p)
             except Exception as ex:
@@ -742,6 +1061,7 @@ if tk is not None:
             self._populate()
 
         def do_new(self):
+            self.stop_recording()
             if not self.confirm_discard():
                 return
             template = None
@@ -767,6 +1087,11 @@ if tk is not None:
                 self.player.stop()
                 self._set_play_button(False)
             self._setup_sent.clear()
+            self._solo_channels.clear()
+            self._muted_channels.clear()
+            self._cc_notice_at.clear()
+            self._clipboard, self._paste_pending = None, False
+            self.roll.config(cursor="")
             self.bpm_var.set(int(round(tempo_bpm(self.m.style))) if Player else 120)
             self.seclist.delete(0, "end")
             bar = self.m.ppq * 4
@@ -778,6 +1103,7 @@ if tk is not None:
         def do_save(self):
             if not self.m.style:
                 return
+            self.stop_recording()
             if not self.m.path:
                 return self.do_save_as()
             self._save_to(self.m.path)
@@ -785,6 +1111,7 @@ if tk is not None:
         def do_save_as(self):
             if not self.m.style:
                 return
+            self.stop_recording()
             p = filedialog.asksaveasfilename(defaultextension=".sty",
                                              filetypes=[("Ritmos Yamaha", "*.sty")])
             if p:
@@ -811,6 +1138,7 @@ if tk is not None:
             return True                   # Não: descarta as alterações e segue
 
         def on_close(self):
+            self.stop_recording()
             if self.confirm_discard():
                 self.key_up()
                 if self.player:
@@ -819,6 +1147,14 @@ if tk is not None:
                     self.midi.close()
                 if self.midi_in:
                     self.midi_in.close()
+                if self._audio_after is not None:
+                    self.after_cancel(self._audio_after)
+                    self._audio_after = None
+                if self.audio_meter:
+                    try:
+                        self.audio_meter.close()
+                    except AudioMeterUnavailable as ex:
+                        messagebox.showerror("Medidor de áudio", str(ex), parent=self)
                 self.destroy()
 
         # ---------- mixer ----------
@@ -871,7 +1207,81 @@ if tk is not None:
 
         def select_channel(self, ch):
             self.m.set_channel(ch)
-            self.refresh_all(scroll=True)
+            self.refresh_all(scroll=True, immediate=True)
+
+        def toggle_channel_solo(self, channel):
+            if channel in self._solo_channels:
+                self._solo_channels.remove(channel)
+            else:
+                self._solo_channels.add(channel)
+            self.rebuild_schedule(immediate=True)
+            self._draw_channel_previews()
+            self.status.set(f"Solo de reprodução {'ativado' if channel in self._solo_channels else 'desativado'} "
+                            f"no canal {channel}.")
+
+        def toggle_channel_mute(self, channel):
+            if channel in self._muted_channels:
+                self._muted_channels.remove(channel)
+            else:
+                self._muted_channels.add(channel)
+            self.rebuild_schedule(immediate=True)
+            self._draw_channel_previews()
+            self.status.set(f"Mudo de reprodução {'ativado' if channel in self._muted_channels else 'desativado'} "
+                            f"no canal {channel}.")
+
+        def duplicate_notes_dialog(self):
+            if not self.m.style or not self.m.sec:
+                return
+            dialog = tk.Toplevel(self)
+            dialog.title("Duplicar notas")
+            dialog.transient(self)
+            dialog.resizable(False, False)
+            body = ttk.Frame(dialog, padding=14)
+            body.pack(fill="both", expand=True)
+            ttk.Label(
+                body, text=f"Origem: {self.m.sec[0]} — canal {self.m.ch} "
+                           f"({len(self.m.notes)} notas)").grid(row=0, column=0, columnspan=2,
+                                                                sticky="w", pady=(0, 10))
+            section_var = tk.StringVar(value=self.m.sec[0])
+            channel_var = tk.StringVar(value=f"{self.m.ch} - {CANAIS.get(self.m.ch, '')}".rstrip())
+            ttk.Label(body, text="Seção de destino").grid(row=1, column=0, sticky="w", padx=(0, 10))
+            section_box = ttk.Combobox(
+                body, state="readonly", textvariable=section_var, width=22,
+                values=[name for name, _, _ in self.m.style.sections()])
+            section_box.grid(row=1, column=1, sticky="ew", pady=3)
+            ttk.Label(body, text="Canal de destino").grid(row=2, column=0, sticky="w", padx=(0, 10))
+            channel_values = [f"{channel} - {CANAIS.get(channel, '')}".rstrip()
+                              for channel in range(1, 17)]
+            channel_box = ttk.Combobox(
+                body, state="readonly", textvariable=channel_var, width=22, values=channel_values)
+            channel_box.grid(row=2, column=1, sticky="ew", pady=3)
+
+            buttons = ttk.Frame(body)
+            buttons.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
+
+            def duplicate():
+                try:
+                    target_channel = int(channel_var.get().split(" - ", 1)[0])
+                    copied, clipped, skipped = self.m.duplicate_notes_to(
+                        section_var.get(), target_channel)
+                except (ValueError, StopIteration) as ex:
+                    messagebox.showerror("Duplicar notas", str(ex), parent=dialog)
+                    return
+                self.refresh_all()
+                details = []
+                if clipped:
+                    details.append(f"{clipped} truncada(s) no fim da seção")
+                if skipped:
+                    details.append(f"{skipped} ignorada(s) por começar fora da seção")
+                summary = f"{copied} nota(s) duplicada(s)"
+                self.status.set(summary + (f"; {', '.join(details)}." if details else "."))
+                dialog.destroy()
+
+            ttk.Button(buttons, text="Cancelar", command=dialog.destroy).pack(side="right")
+            ttk.Button(buttons, text="Duplicar", style="Accent.TButton",
+                       command=duplicate).pack(side="right", padx=(0, 8))
+            dialog.grab_set()
+            section_box.focus_set()
 
         def reset_fader(self, ch):
             """Duplo clique no número: volta ao padrão (no pan, centro)."""
@@ -919,9 +1329,10 @@ if tk is not None:
             except Exception:
                 pass
 
-        def after_change(self):
+        def after_change(self, immediate=False):
             self.update_title()
-            self.rebuild_schedule()
+            self.rebuild_schedule(immediate=immediate)
+            self._draw_channel_previews()
 
         # ---------- reprodução MIDI ----------
         def refresh_ports(self):
@@ -932,16 +1343,24 @@ if tk is not None:
                     self.status.set(f"MIDI indisponível: {ex}")
             if self.midi is None:
                 self.port_cb.config(values=[])
+                self.out_status_var.set("MIDI — SAÍDA: indisponível")
                 self.status.set("Para tocar, instale: pip install python-rtmidi")
+                self.refresh_inputs()
                 return
             ports = self.midi.ports()
             self.port_cb.config(values=ports)
+            if self.midi.port is not None and (
+                    self.midi.port >= len(ports) or ports[self.midi.port] != self.port_var.get()):
+                self.midi.close()
             if ports and self.port_var.get() not in ports:
                 pick = next((i for i, n in enumerate(ports)
                              if any(k in n.lower() for k in ("psr", "sx600", "yamaha"))), None)
                 if pick is not None:
                     self.port_cb.current(pick)
                     self.on_port()
+            self.out_status_var.set(
+                "MIDI — SAÍDA: conectada" if self.midi.port is not None
+                else "MIDI — SAÍDA: desconectada")
             self.status.set(f"{len(ports)} porta(s) MIDI encontrada(s)")
             self.refresh_inputs()
 
@@ -950,32 +1369,204 @@ if tk is not None:
                 try:
                     self.midi_in = MidiIn()
                 except Exception as ex:
+                    self.in_status_var.set("MIDI — ENTRADA: erro")
                     self.status.set(f"Entrada MIDI indisponível: {ex}")
                     return
             if self.midi_in is None:
+                self.in_status_var.set("MIDI — ENTRADA: indisponível")
                 return
             names = self.midi_in.ports()
             self.in_cb.config(values=names)
+            if self.midi_in.port is not None and self.in_var.get() not in names:
+                self.midi_in.close()
+                self._kb_down.clear()
+                self._draw_kb()
             if names and (force or self.in_var.get() not in names):
                 pick = match_input_port(self.port_var.get(), names)
                 if pick is not None:
                     self.in_cb.current(pick)
                     self.on_in_port()
+            self.in_status_var.set(
+                "MIDI — ENTRADA: conectada" if self.midi_in.port is not None
+                else "MIDI — ENTRADA: desconectada")
 
         def on_in_port(self, _=None):
+            self.stop_recording()
             idx = self.in_cb.current()
             if self.midi_in is None or idx < 0:
+                self.in_status_var.set("MIDI — ENTRADA: desconectada")
                 return
             try:
                 self.midi_in.open(idx)
             except Exception as ex:
+                self.in_status_var.set("MIDI — ENTRADA: erro")
                 messagebox.showerror("Entrada MIDI", str(ex))
                 return
+            self.in_status_var.set("MIDI — ENTRADA: conectada")
             self._kb_down.clear()
             self._draw_kb()
             if not self._in_polling:
                 self._in_polling = True
                 self.after(15, self._poll_in)
+
+        def toggle_recording(self):
+            if self._paste_pending:
+                self.cancel_paste()
+            if self._counting_in:
+                self.cancel_count_in()
+                return
+            if self._recording:
+                self.stop_recording()
+                return
+            if not self.m.sec or not self.m.style:
+                self.status.set("Abra um ritmo e selecione a seção/canal para gravar.")
+                return
+            if Player is None or not rtmidi_available():
+                self.status.set("Para gravar pelo teclado, instale: pip install python-rtmidi")
+                return
+            if self.midi_in is None:
+                self.refresh_inputs()
+            if self.midi_in is None:
+                self.status.set("Não foi possível inicializar a entrada MIDI.")
+                return
+            if self.midi_in.port is None:
+                self.status.set("Selecione uma porta em MIDI — ENTRADA antes de gravar.")
+                return
+            if self.player and self.player.playing:
+                self.player.stop()
+                self._set_play_button(False)
+                self._hide_playhead()
+            try:
+                bpm = float(self.bpm_var.get())
+            except (ValueError, tk.TclError):
+                bpm = 120.0
+            if bpm <= 0:
+                bpm = 120.0
+            self._record_bpm = bpm
+            self._record_section = self.m.sec
+            self._record_channel = self.m.ch
+            if self.midi is None or self.midi.port is None:
+                self.refresh_ports()
+            self._count_in_midi = self.midi is not None and self.midi.port is not None
+            self._count_in_started = time.monotonic()
+            self._count_in_last_beat = -1
+            self._counting_in = True
+            self.play_btn.config(state="disabled")
+            self.record_btn.config(text="\u25cf")
+            self._count_in_tick()
+
+        def _count_in_tick(self):
+            if not self._counting_in:
+                return
+            beat_length = 60.0 / self._record_bpm
+            elapsed = max(0.0, time.monotonic() - self._count_in_started)
+            if elapsed >= 4 * beat_length:
+                self._counting_in = False
+                self._count_in_after = None
+                self._begin_recording()
+                return
+            beat = int(elapsed / beat_length)
+            if beat != self._count_in_last_beat:
+                self._count_in_last_beat = beat
+                remaining = 4 - beat
+                source = "MIDI" if self._count_in_midi else "sistema"
+                self.status.set(f"Metrônomo {source} — gravação em {remaining}...")
+                self._metronome_click(beat)
+            next_beat = (beat + 1) * beat_length
+            delay = max(1, round((next_beat - elapsed) * 1000))
+            self._count_in_after = self.after(delay, self._count_in_tick)
+
+        def _metronome_click(self, beat):
+            pitch = 76 if beat == 0 else 77
+            velocity = 110 if beat == 0 else 82
+            if self._count_in_midi and self.midi is not None and self.midi.port is not None:
+                try:
+                    self.midi.send(bytes([0x99, pitch, velocity]))
+                    self.after(70, lambda p=pitch: self._metronome_note_off(p))
+                    return
+                except Exception as ex:
+                    self._count_in_midi = False
+                    self.status.set(f"Falha no clique MIDI: {ex}. Usando aviso sonoro do sistema.")
+            self.bell()
+
+        def _metronome_note_off(self, pitch):
+            if self.midi is not None and self.midi.port is not None:
+                try:
+                    self.midi.send(bytes([0x89, pitch, 0]))
+                except Exception as ex:
+                    self.status.set(f"Falha ao encerrar o clique MIDI: {ex}")
+
+        def _begin_recording(self):
+            self._record_started = time.monotonic()
+            self._record_pending = {}
+            self._recorded_notes = False
+            self.m.begin_recording()
+            self._recording = True
+            self.record_btn.config(text="\u25cf")
+            self.status.set(f"Gravando {self._record_section[0]} — canal {self._record_channel}.")
+            self._update_record_playhead()
+            self.after(30, self._tick_playhead)
+
+        def _record_tick(self):
+            elapsed = max(0.0, time.monotonic() - self._record_started)
+            tick = round(elapsed * self._record_bpm * self.m.ppq / 60.0)
+            return min(self._record_section[2] - self._record_section[1], tick)
+
+        def _record_note_off(self, pitch, end_tick):
+            pending = self._record_pending.get(pitch)
+            if not pending:
+                return
+            start_tick, velocity = pending.pop(0)
+            if not pending:
+                del self._record_pending[pitch]
+            if self.m.add_recorded_note(start_tick, end_tick, pitch, velocity):
+                self._recorded_notes = True
+                self.redraw()
+                self.after_change()
+
+        def _record_midi(self, event):
+            if not self._recording:
+                return
+            tick = self._record_tick()
+            if event[0] == "on":
+                if tick < self._record_section[2] - self._record_section[1]:
+                    self._record_pending.setdefault(event[1], []).append((tick, event[2]))
+            elif event[0] == "off":
+                self._record_note_off(event[1], tick)
+            elif event[0] == "clear":
+                for pitch in list(self._record_pending):
+                    while self._record_pending.get(pitch):
+                        self._record_note_off(pitch, tick)
+
+        def stop_recording(self):
+            if self._counting_in:
+                self.cancel_count_in()
+                return
+            if not self._recording:
+                return
+            tick = self._record_tick()
+            for pitch in list(self._record_pending):
+                while self._record_pending.get(pitch):
+                    self._record_note_off(pitch, tick)
+            self._record_pending.clear()
+            self.m.end_recording()
+            self._recording = False
+            self._set_play_button(False)
+            self.record_btn.config(text="\u25cf")
+            self.status.set("Gravação concluída." if self._recorded_notes else "Gravação encerrada sem notas.")
+            self.redraw()
+            self.after_change()
+
+        def cancel_count_in(self):
+            if not self._counting_in:
+                return
+            self._counting_in = False
+            if self._count_in_after is not None:
+                self.after_cancel(self._count_in_after)
+                self._count_in_after = None
+            self._set_play_button(False)
+            self.record_btn.config(text="\u25cf")
+            self.status.set("Contagem cancelada.")
 
         def _poll_in(self):
             if self.midi_in is None or self.midi_in.port is None:
@@ -989,16 +1580,60 @@ if tk is not None:
             ev = parse_midi_in(msg)
             if not ev:
                 return
+            self._record_midi(ev)
+            if ev[0] == "cc":
+                self._on_midi_cc(*ev[1:])
+                return
             if ev[0] == "on":
                 self._kb_down[ev[1]] = ev[2]
-                self.status.set(f"Tecla do teclado: {nome_nota(ev[1])} ({ev[1]})  velocity {ev[2]}")
+                if not self._recording:
+                    self.status.set(f"Tecla do teclado: {nome_nota(ev[1])} ({ev[1]})  velocity {ev[2]}")
                 if len(self._kb_down) == 1:
                     self._ensure_visible(ev[1])
             elif ev[0] == "off":
                 self._kb_down.pop(ev[1], None)
-            else:
+            elif ev[0] == "clear":
                 self._kb_down.clear()
             self._draw_kb()
+
+        def _on_midi_cc(self, channel, controller, value):
+            param = next((name for name, (cc, _, _) in MIX_PARAMS.items()
+                          if cc == controller), None)
+            if param is None or not self.m.sec or not self.m.style:
+                return
+            previous = self.m.param_value(channel, param)
+            everywhere = self.mix_scope_var.get() == "todas"
+            updated = self.m.set_param(channel, param, value, everywhere=everywhere)
+            if updated is None:
+                key = (self.m.sec[0], channel, param)
+                now = time.monotonic()
+                if now - self._cc_notice_at.get(key, 0) >= 1:
+                    self._cc_notice_at[key] = now
+                    self.status.set(
+                        f"Controle MIDI {MIX_PARAMS[param][2]} do canal {channel} não aplicado "
+                        "porque está automatizado.")
+                return
+            current = self.m.param_value(channel, param)
+            self.update_title()
+            if current != previous:
+                self.rebuild_schedule()
+            if self.show_mixer_var.get():
+                if channel not in self._mix_ui and current != previous:
+                    self.rebuild_mixer()
+                elif self.mix_param_var.get() == param and channel in self._mix_ui:
+                    self._update_mixer_channel(channel)
+
+        def _update_mixer_channel(self, channel):
+            ui = self._mix_ui.get(channel)
+            if ui is None:
+                return
+            param = self.mix_param_var.get()
+            value = self.m.param_value(channel, param)
+            editable = self.m.param_editable(channel, param)
+            ui["var"].set(fmt_param(param, value) if editable else "auto")
+            ui["shown"] = MIX_PARAMS[param][1] if value is None else value
+            ui["touched"] = value is not None
+            ui["scale"].set(ui["shown"])
 
         def _ensure_visible(self, p):
             """Rola o piano roll só se a tecla apertada estiver fora da parte visível."""
@@ -1029,14 +1664,18 @@ if tk is not None:
 
         def on_port(self, _=None):
             idx = self.port_cb.current()
-            if self.midi is not None and idx >= 0:
-                self._setup_sent.clear()
-                try:
-                    self.midi.open(idx)
-                except Exception as ex:
-                    messagebox.showerror("Porta MIDI", str(ex))
-                    return
-                self.refresh_inputs(force=True)       # a entrada do mesmo teclado
+            if self.midi is None or idx < 0:
+                self.out_status_var.set("MIDI — SAÍDA: desconectada")
+                return
+            self._setup_sent.clear()
+            try:
+                self.midi.open(idx)
+            except Exception as ex:
+                self.out_status_var.set("MIDI — SAÍDA: erro")
+                messagebox.showerror("Porta MIDI", str(ex))
+                return
+            self.out_status_var.set("MIDI — SAÍDA: conectada")
+            self.refresh_inputs(force=True)       # a entrada do mesmo teclado
 
         def make_schedule(self):
             solo = self.scope_var.get().startswith("Só")
@@ -1049,7 +1688,69 @@ if tk is not None:
                                   channel=self.m.ch if solo else None, bpm=bpm,
                                   send_setup=bool(self.setup_var.get()),
                                   out_channel=int(oc) if solo and oc.isdigit() else None,
-                                  range_ticks=self.m.range, start_tick=self.m.start)
+                                  range_ticks=self.m.range, start_tick=self.m.start,
+                                  channels=self._playback_channels())
+
+        def _playback_channels(self):
+            if not self._solo_channels and not self._muted_channels:
+                return None
+            channels = self._solo_channels or set(range(1, 17))
+            return channels - self._muted_channels
+
+        def _channel_timbre(self, channel):
+            first = self.m.style.sections()[0][1]
+            bank = [0, 0]
+            program = None
+            for event in self.m.style.events:
+                if event.tick >= first:
+                    break
+                if event.kind != "ch" or event.channel != channel:
+                    continue
+                kind = event.status & 0xF0
+                if kind == 0xB0 and event.data[0] in (0, 32):
+                    bank[0 if event.data[0] == 0 else 1] = event.data[1]
+                elif kind == 0xC0:
+                    program = event.data[0]
+            return (bank[0], bank[1], program) if program is not None else None
+
+        def update_timbre_info(self):
+            if not self.m.style:
+                self.timbre_info_var.set("Timbre do arquivo: não definido")
+                return
+            timbre = self._channel_timbre(self.m.ch)
+            if timbre is None:
+                self.timbre_info_var.set("Timbre do arquivo: não definido")
+                return
+            bank_msb, bank_lsb, program = timbre
+            name = gm_program_name(self.m.ch, bank_msb, bank_lsb, program)
+            if name:
+                self.timbre_info_var.set(f"Timbre do arquivo: {name}")
+                return
+            self.timbre_info_var.set(
+                f"Timbre do arquivo: banco {bank_msb}/{bank_lsb}, programa {program + 1}")
+
+        def apply_channel_timbre(self):
+            if not self.m.style:
+                self.status.set("Abra um ritmo para aplicar o timbre.")
+                return
+            if self.midi is None or self.midi.port is None:
+                self.refresh_ports()
+            if self.midi is None or self.midi.port is None:
+                self.status.set("Selecione uma saída MIDI para aplicar o timbre.")
+                return
+            oc = self.outch_var.get()
+            out_channel = int(oc) if self.scope_var.get().startswith("Só") and oc.isdigit() else None
+            messages = timbre_messages(self.m.style, self.m.ch, out_channel)
+            if not any(msg[0] & 0xF0 == 0xC0 for msg in messages):
+                self.status.set(f"O canal {self.m.ch} não tem timbre definido no arquivo.")
+                return
+            try:
+                for msg in messages:
+                    self.midi.send(msg)
+            except Exception as ex:
+                messagebox.showerror("Aplicar timbre", str(ex))
+                return
+            self.status.set(f"Timbre do canal {self.m.ch} enviado ao teclado.")
 
         def restart_play(self):
             """Se estiver tocando, recomeça já com o novo trecho/ponto de início."""
@@ -1100,15 +1801,24 @@ if tk is not None:
                 self.redraw()
                 self.restart_play()
 
-        def rebuild_schedule(self):
+        def rebuild_schedule(self, immediate=False):
             if self.player and self.player.playing and self.m.sec:
-                self.player.set_schedule(self.make_schedule())
+                schedule = self.make_schedule()
+                position = self.player.position() if immediate else None
+                if position is None or position[1] != schedule:
+                    self.player.set_schedule(schedule, immediate=immediate)
 
         def toggle_play(self):
+            if self._counting_in or self._recording:
+                self.status.set("Pare a gravação antes de iniciar a reprodução.")
+                return
             if self.player and self.player.playing:
-                self.player.stop()
-                self._set_play_button(False)
-                self._hide_playhead()
+                if self.player.paused:
+                    if not self.player.resume():
+                        self.status.set("Não foi possível retomar a reprodução.")
+                        return
+                    self._set_play_button(True)
+                    self.status.set("Reprodução retomada.")
                 return
             if not self.m.style:
                 return
@@ -1126,6 +1836,24 @@ if tk is not None:
             self._set_play_button(True)
             self.after(300, self._poll_player)
             self.after(30, self._tick_playhead)
+
+        def toggle_pause(self):
+            if self._counting_in or self._recording:
+                self.status.set("A gravação ainda não pode ser pausada.")
+                return
+            if not self.player or not self.player.playing or self.player.paused:
+                return
+            if not self.player.pause():
+                self.status.set("Não foi possível pausar a reprodução.")
+                return
+            self._set_play_button(True)
+            self.status.set("Reprodução pausada.")
+
+        def stop_play(self):
+            if self.player and self.player.playing:
+                self.player.stop()
+            self._set_play_button(False)
+            self._hide_playhead()
 
         # ---------- ouvir notas (teclado e piano roll) ----------
         def _audition_channel(self):
@@ -1193,11 +1921,29 @@ if tk is not None:
 
         # ---------- linha de reprodução ----------
         def _tick_playhead(self):
-            if self.player and self.player.playing:
+            if self._recording:
+                self._update_record_playhead()
+                self.after(30, self._tick_playhead)
+            elif self.player and self.player.playing:
                 self._update_playhead()
                 self.after(30, self._tick_playhead)
             else:
                 self._hide_playhead()
+
+        def _update_record_playhead(self):
+            if not self._recording or not self.m.sec:
+                return
+            x = self._record_tick() * self.ppt()
+            if self._ph is None:
+                self._ph = self.roll.create_line(
+                    x, 0, x, 128 * ROW, fill=self.pal["playhead"], width=2)
+                self._ph_r = self.ruler.create_line(
+                    x, 0, x, RULER_H, fill=self.pal["playhead"], width=3)
+            else:
+                self.roll.coords(self._ph, x, 0, x, 128 * ROW)
+                self.ruler.coords(self._ph_r, x, 0, x, RULER_H)
+            if self.follow_var.get():
+                self._follow(x)
 
         def _hide_playhead(self):
             if self._ph is not None:
@@ -1206,6 +1952,9 @@ if tk is not None:
                 self._ph = self._ph_r = None
 
         def _update_playhead(self):
+            if self._recording:
+                self._update_record_playhead()
+                return
             pos = self.player.position() if self.player else None
             if not pos or not self.m.sec or pos[1].section != self.m.sec[0]:
                 self._hide_playhead()               # parado, ou tocando outra seção
@@ -1246,12 +1995,14 @@ if tk is not None:
             sel = self.seclist.curselection()
             if not sel or not self.m.style:
                 return
+            self.stop_recording()
             self.m.open_section(self.m.style.sections()[sel[0]][0])
-            self.refresh_all(scroll=True)
+            self.refresh_all(scroll=True, immediate=True)
 
         def on_channel(self, _=None):
+            self.stop_recording()
             self.m.set_channel(self.chbox.current() + 1)
-            self.refresh_all(scroll=True)
+            self.refresh_all(scroll=True, immediate=True)
 
         def on_snap(self, _=None):
             self.m.grade = self.snap_var.get()
@@ -1270,12 +2021,57 @@ if tk is not None:
             self.redraw()
 
         def do_undo(self):
+            self.stop_recording()
             if self.m.undo():
                 self.refresh_all()
 
-        def on_delete_key(self, _=None):
-            if isinstance(self.focus_get(), (tk.Spinbox, ttk.Spinbox, ttk.Combobox, tk.Entry, ttk.Entry)):
+        def _text_entry_focused(self):
+            return isinstance(self.focus_get(), (tk.Spinbox, ttk.Spinbox, ttk.Combobox,
+                                                  tk.Entry, ttk.Entry))
+
+        def copy_selected_range(self, event=None):
+            if event is not None and self._text_entry_focused():
                 return
+            if not self.m.sec:
+                return
+            self._clipboard = self.m.copy_range_notes()
+            self._paste_pending = False
+            self.roll.config(cursor="")
+            if self._clipboard is None:
+                self.status.set("Arraste na régua para selecionar o trecho antes de copiar.")
+            elif not self._clipboard:
+                self.status.set(f"Não há notas no trecho selecionado do canal {self.m.ch}.")
+            else:
+                self.status.set(f"{len(self._clipboard)} nota(s) copiadas do canal {self.m.ch}. "
+                                "Use Colar e clique no destino no piano roll.")
+            return "break"
+
+        def start_paste(self, event=None):
+            if event is not None and self._text_entry_focused():
+                return
+            if self._recording or self._counting_in:
+                self.status.set("Finalize a gravação antes de colar notas.")
+                return "break"
+            if not self._clipboard:
+                self.status.set("Copie primeiro um trecho que contenha notas.")
+                return "break"
+            self._paste_pending = True
+            self.roll.focus_set()
+            self.roll.config(cursor="crosshair")
+            self.status.set("Clique no piano roll para escolher o início da colagem. Esc cancela.")
+            return "break"
+
+        def cancel_paste(self, _=None):
+            if self._paste_pending:
+                self._paste_pending = False
+                self.roll.config(cursor="")
+                self.status.set("Colagem cancelada.")
+                return "break"
+
+        def on_delete_key(self, _=None):
+            if self._text_entry_focused():
+                return
+            self.stop_recording()
             if self.m.delete_selected():
                 self.redraw()
                 self.after_change()
@@ -1284,6 +2080,22 @@ if tk is not None:
         def on_press(self, e):
             if not self.m.sec:
                 return
+            if self._paste_pending:
+                self._paste_pending = False
+                self.roll.config(cursor="")
+                copied, clipped, skipped = self.m.paste_notes_at(
+                    self._clipboard, self.ev_tp(e)[0])
+                if copied:
+                    self.refresh_all()
+                details = []
+                if clipped:
+                    details.append(f"{clipped} cortada(s) no fim da seção")
+                if skipped:
+                    details.append(f"{skipped} ignorada(s) por ficar fora da seção")
+                summary = f"{copied} nota(s) colada(s)"
+                self.status.set(summary + (f"; {', '.join(details)}." if details else "."))
+                return "break"
+            self.stop_recording()
             self.roll.focus_set()
             tick, pitch = self.ev_tp(e)
             n = self.m.press(tick, pitch, EDGE / self.ppt())
@@ -1316,6 +2128,9 @@ if tk is not None:
         def on_hover(self, e):
             if not self.m.sec:
                 return
+            if self._paste_pending:
+                self.roll.config(cursor="crosshair")
+                return
             tick, pitch = self.ev_tp(e)
             n = self.m.hit(tick, pitch)
             edge = n is not None and n.end - tick <= EDGE / self.ppt()
@@ -1328,19 +2143,110 @@ if tk is not None:
             self.vel_var.set(self.m.sel.velocity if self.m.sel else self.m.vel)
 
         # ---------- desenho ----------
-        def refresh_all(self, scroll=False):
+        def refresh_all(self, scroll=False, immediate=False):
             counts = self.m.counts()
             vals = [f"Canal {c} - {CANAIS.get(c, '')} [{counts.get(c, 0)}]".replace(" -  [", " [")
                     for c in range(1, 17)]
             self.chbox.config(values=vals)
             self.chbox.current(self.m.ch - 1)
+            self.update_timbre_info()
             self.sync_vel()
             self.rebuild_mixer()
             self.draw_keys()
             self.redraw()
-            self.after_change()
+            self.after_change(immediate=immediate)
             if scroll:
                 self.scroll_to_notes()
+
+        def _draw_channel_previews(self):
+            canvas = self.channel_preview
+            canvas.delete("all")
+            counts = self.m.counts() if self.m.sec else {}
+            self._preview_channels = sorted(counts)
+            width = max(canvas.winfo_width(), int(canvas.cget("width")))
+            if not self._preview_channels:
+                canvas.create_text(8, 18, text="Sem canais com notas",
+                                   anchor="nw", fill=self.pal["muted"], font=self._font(8))
+                canvas.config(scrollregion=(0, 0, width, 36))
+                return
+
+            _, t0, t1 = self.m.sec
+            duration = max(1, t1 - t0)
+            notes_by_channel = {channel: [] for channel in self._preview_channels}
+            for note in self.m.style._all_notes():
+                channel_notes = notes_by_channel.get(note.channel)
+                if channel_notes is not None:
+                    if t0 <= note.start < t1:
+                        channel_notes.append(note)
+            canvas.config(scrollregion=(0, 0, width,
+                                        len(self._preview_channels) * CHANNEL_PREVIEW_H))
+            for index, channel in enumerate(self._preview_channels):
+                y = index * CHANNEL_PREVIEW_H
+                selected = channel == self.m.ch
+                canvas.create_rectangle(
+                    2, y + 2, width - 2, y + CHANNEL_PREVIEW_H - 3,
+                    fill=self.pal["panel2"], outline=self.pal["accent"] if selected
+                    else self.pal["border"], width=2 if selected else 1)
+                part = CANAIS.get(channel, f"Canal {channel}")
+                count = counts[channel]
+                canvas.create_text(8, y + 7, text=f"{channel} {part} [{count}]",
+                                   anchor="nw", fill=self.pal["fg"], font=self._font(8, "bold"))
+                for label, x0, active, color in (
+                        ("S", width - 72, channel in self._solo_channels, self.pal["accent"]),
+                        ("M", width - 38, channel in self._muted_channels, self.pal["danger"])):
+                    x1 = x0 + 29
+                    canvas.create_rectangle(
+                        x0, y + 4, x1, y + 22,
+                        fill=color if active else self.pal["btn"],
+                        outline=color if active else self.pal["border"])
+                    canvas.create_text(
+                        (x0 + x1) / 2, y + 13, text=label,
+                        fill=self.pal["accent_fg"] if active else self.pal["muted"],
+                        font=self._font(8, "bold"))
+                left, top = 7, y + 25
+                plot_width, plot_height = width - 14, 42
+                canvas.create_rectangle(left, top, left + plot_width, top + plot_height,
+                                        fill=self.pal["roll_bg"], outline=self.pal["border"])
+                bar = self.m.ppq * 4
+                for tick in range(bar, duration, bar):
+                    x = left + plot_width * tick / duration
+                    canvas.create_line(x, top, x, top + plot_height,
+                                       fill=self.pal["roll_bar"])
+                audible = (not self._solo_channels or channel in self._solo_channels) \
+                    and channel not in self._muted_channels
+                color = (self.pal["note_sel"] if selected else self.pal["note"]) \
+                    if audible else self.pal["muted"]
+                for note in notes_by_channel[channel]:
+                    start = max(0, note.start - t0) / duration
+                    end = min(duration, note.end - t0) / duration
+                    x0 = left + plot_width * start
+                    x1 = max(x0 + 2, left + plot_width * end)
+                    note_y = top + 2 + (127 - note.pitch) * (plot_height - 4) / 127
+                    canvas.create_rectangle(x0, note_y - 1, x1, note_y + 1,
+                                            fill=color, outline="")
+
+        def on_channel_preview_click(self, event):
+            index = int(self.channel_preview.canvasy(event.y) // CHANNEL_PREVIEW_H)
+            if index < len(self._preview_channels):
+                channel = self._preview_channels[index]
+                local_y = self.channel_preview.canvasy(event.y) - index * CHANNEL_PREVIEW_H
+                if 3 <= local_y <= 23:
+                    if self.channel_preview.canvasx(event.x) >= self.channel_preview.winfo_width() - 72 \
+                            and self.channel_preview.canvasx(event.x) < self.channel_preview.winfo_width() - 43:
+                        self.toggle_channel_solo(channel)
+                        return "break"
+                    if self.channel_preview.canvasx(event.x) >= self.channel_preview.winfo_width() - 38 \
+                            and self.channel_preview.canvasx(event.x) < self.channel_preview.winfo_width() - 9:
+                        self.toggle_channel_mute(channel)
+                        return "break"
+                self.chbox.current(channel - 1)
+                self.on_channel()
+            return "break"
+
+        def on_channel_preview_wheel(self, event):
+            direction = -1 if event.num == 4 or event.delta > 0 else 1
+            self.channel_preview.yview_scroll(direction * 3, "units")
+            return "break"
 
         def scroll_to_notes(self):
             self.update_idletasks()

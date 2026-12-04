@@ -5,8 +5,8 @@ import unittest
 from unittest import mock
 
 from sty_core import Style
-from sty_player import (MidiIn, Player, build_schedule, match_input_port, parse_midi_in,
-                        setup_messages, tempo_bpm)
+from sty_player import (MidiIn, Player, Schedule, build_schedule, match_input_port, parse_midi_in,
+                        setup_messages, tempo_bpm, timbre_messages)
 from tests import helpers as h
 
 FAST = 138 * 200          # andamento acelerado: 1 compasso dura ~10 ms
@@ -27,6 +27,9 @@ class Saida:
 
     def ons(self):
         return [m for m in self.msgs if m[0] & 0xF0 == 0x90]
+
+    def offs(self):
+        return [m for m in self.msgs if m[0] & 0xF0 == 0x80]
 
 
 def esperar(cond, tempo=5.0):
@@ -61,12 +64,31 @@ class TestSchedule(unittest.TestCase):
         self.assertTrue(all(m[0] & 0xF0 in (0xB0, 0xC0) for m in msgs))
         self.assertEqual(build_schedule(self.s, "Main A", send_setup=False).setup, [])
 
+    def test_timbre_messages_isola_banco_e_programa_e_redireciona_canal(self):
+        msgs = timbre_messages(self.s, 9)
+        self.assertEqual(msgs, [bytes([0xB8, 0, 62]), bytes([0xC8, 0])])
+        self.assertEqual(timbre_messages(self.s, 9, 1),
+                         [bytes([0xB0, 0, 62]), bytes([0xC0, 0])])
+
     def test_so_um_canal_e_redirecionamento(self):
         sc = build_schedule(self.s, "Main A", channel=11)
         self.assertEqual({m[0] & 0x0F for _, m in sc.events}, {10})
         self.assertEqual(len(eventos(sc, 0x90)), 4)
         rd = build_schedule(self.s, "Main A", channel=11, out_channel=1)
         self.assertEqual({m[0] & 0x0F for _, m in rd.events}, {0})
+
+    def test_lista_de_canais_filtra_notas_e_mensagens_de_setup(self):
+        sc = build_schedule(self.s, "Main A", channels={9, 11})
+        self.assertEqual({m[0] & 0x0F for _, m in sc.events}, {8, 10})
+        self.assertEqual(len(eventos(sc, 0x90)), 7)
+        self.assertEqual({m[0] & 0x0F for m in sc.setup}, {8})
+
+        intersected = build_schedule(self.s, "Main A", channel=11, channels={9, 11})
+        self.assertEqual({m[0] & 0x0F for _, m in intersected.events}, {10})
+        self.assertEqual(intersected.setup, [])
+        silent = build_schedule(self.s, "Main A", channels=set())
+        self.assertEqual(silent.events, [])
+        self.assertEqual(silent.setup, [])
 
     def test_trecho_em_loop(self):
         sc = build_schedule(self.s, "Main A", range_ticks=(h.BAR, 2 * h.BAR))   # só o 2º compasso
@@ -122,6 +144,30 @@ class TestPlayer(unittest.TestCase):
         self.p.stop()
         self.assertTrue(len(self.out.msgs) > marca)
 
+    def test_atualizar_filtro_imediatamente_preserva_posicao_e_notas_ativas(self):
+        anterior = Schedule(events=[
+            (0.0, bytes([0x90, 60, 100])),
+            (0.4, bytes([0x80, 60, 0])),
+        ], length=0.6)
+        novo = Schedule(events=[
+            (0.0, bytes([0x91, 62, 90])),
+            (0.4, bytes([0x81, 62, 0])),
+        ], length=0.6)
+        self.p.play(anterior)
+        self.assertTrue(esperar(lambda: self.out.ons()))
+        time.sleep(0.04)
+        pos_antes = self.p.position()[0]
+
+        self.p.set_schedule(novo, immediate=True)
+
+        self.assertTrue(esperar(lambda: any(m[:2] == bytes([0x91, 62])
+                                            for m in self.out.ons())))
+        self.assertTrue(esperar(lambda: self.p.position()[1] is novo))
+        pos_depois, _ = self.p.position()
+        self.assertGreaterEqual(pos_depois, pos_antes - 0.02)
+        self.assertLess(pos_depois, 0.3)
+        self.assertIn(bytes([0x80, 60, 0]), self.out.msgs)
+
     def test_posicao_durante_o_play(self):
         sc = build_schedule(self.s, "Main A", bpm=FAST)
         self.assertIsNone(self.p.position())
@@ -130,6 +176,36 @@ class TestPlayer(unittest.TestCase):
         t, s = self.p.position()
         self.assertTrue(0 <= t <= sc.length)
         self.assertEqual(s.section, "Main A")
+
+    def test_pausar_congela_posicao_e_retoma_notas_sustentadas(self):
+        sched = Schedule(events=[
+            (0.0, bytes([0x90, 60, 90])),
+            (0.4, bytes([0x80, 60, 0])),
+        ], length=0.5)
+        self.p.play(sched)
+        self.assertTrue(esperar(lambda: self.out.ons()))
+        time.sleep(0.03)
+        self.assertTrue(self.p.pause())
+        pos = self.p.position()[0]
+        self.assertTrue(self.p.paused)
+        time.sleep(0.04)
+        self.assertAlmostEqual(self.p.position()[0], pos, delta=0.01)
+        self.assertTrue(self.p.resume())
+        self.assertTrue(esperar(lambda: len(self.out.offs()) >= 2))
+        self.assertFalse(self.p.paused)
+
+    def test_parar_enquanto_pausado(self):
+        sched = Schedule(events=[
+            (0.0, bytes([0x90, 60, 90])),
+            (0.4, bytes([0x80, 60, 0])),
+        ], length=0.5)
+        self.p.play(sched)
+        self.assertTrue(esperar(lambda: self.out.ons()))
+        self.assertTrue(self.p.pause())
+        self.p.stop()
+        self.assertFalse(self.p.playing)
+        self.assertIsNone(self.p.position())
+        self.assertIn(bytes([0xB0, 123, 0]), self.out.msgs)
 
 
 class TestEntradaMidi(unittest.TestCase):
@@ -147,7 +223,8 @@ class TestEntradaMidi(unittest.TestCase):
         self.assertEqual(parse_midi_in(bytes([0x90, 60, 0])), ("off", 60))
         self.assertEqual(parse_midi_in(bytes([0x83, 60, 64])), ("off", 60))
         self.assertEqual(parse_midi_in(bytes([0xB0, 123, 0])), ("clear",))
-        self.assertIsNone(parse_midi_in(bytes([0xB0, 64, 127])))
+        self.assertEqual(parse_midi_in(bytes([0xBA, 7, 92])), ("cc", 11, 7, 92))
+        self.assertEqual(parse_midi_in(bytes([0xB0, 64, 127])), ("cc", 1, 64, 127))
         self.assertIsNone(parse_midi_in(b""))
 
     def test_midiin_com_rtmidi_simulado(self):
