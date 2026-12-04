@@ -1,0 +1,3 @@
+# Opcional: necessário só para tocar no teclado e receber as teclas dele por MIDI.
+# O Tkinter vem com o Python (no Linux: sudo apt install python3-tk).
+python-rtmidi>=1.5
